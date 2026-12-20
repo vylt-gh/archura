@@ -697,14 +697,43 @@ fn emit_text_element(
     };
 
     let is_chrome_layer = ui.raw_attrs.get("chrome_layer").map(String::as_str) == Some("1");
-    let (anchor, tx) = if let Some(ix) = ui
-        .raw_attrs
-        .get("ink_min_x")
-        .and_then(|s| s.parse::<f32>().ok())
-        && !is_chrome_layer
-        && ui.style.text_align == TextAlign::Left
+    let use_ink_metrics = ui.style.provenance != StyleProvenance::ExactDom && !is_chrome_layer;
+    let ink_min_x = use_ink_metrics
+        .then(|| ui.raw_attrs.get("ink_min_x").and_then(|s| s.parse::<f32>().ok()))
+        .flatten();
+    let ink_max_x = use_ink_metrics
+        .then(|| ui.raw_attrs.get("ink_max_x").and_then(|s| s.parse::<f32>().ok()))
+        .flatten();
+    let ink_min_y = use_ink_metrics
+        .then(|| ui.raw_attrs.get("ink_min_y").and_then(|s| s.parse::<f32>().ok()))
+        .flatten();
+    let ink_max_y = use_ink_metrics
+        .then(|| ui.raw_attrs.get("ink_max_y").and_then(|s| s.parse::<f32>().ok()))
+        .flatten();
+
+    let lines: Vec<&str> = txt.lines().collect();
+    let single_line = lines.len() <= 1;
+    let glyph_metrics = if single_line && (ink_min_x.is_some() || ink_min_y.is_some()) {
+        font_embed::measure_text_glyph_metrics(fam_effective, fw, ui.style.italic, txt, fs)
+    } else {
+        None
+    };
+
+    let (anchor, tx) = if let Some(ix) = ink_min_x
+        && single_line
     {
-        ("start", b.x + ix)
+        // `ink_min_x` is the first strong-core ink column; subtract the first glyph's left
+        // sidebearing (clamped at `b.x` when text is flush at the window's x=0 edge) so the
+        // outline lands on the exact measured pixel column!
+        let lsb = glyph_metrics.map(|m| m.first_lsb_px).unwrap_or(0.0);
+        // Core ink pixel `ix` covers [ix, ix+1]; outline edge sits ~0.25px into the first core pixel.
+        let raw_tx = b.x + ix + 0.25 - lsb;
+        let clamped_tx = if ix <= 0.5 && b.x <= 0.5 {
+            raw_tx.max(0.0)
+        } else {
+            raw_tx
+        };
+        ("start", clamped_tx)
     } else {
         match ui.style.text_align {
             TextAlign::Center => ("middle", b.x + b.width * 0.5),
@@ -722,6 +751,41 @@ fn emit_text_element(
         }
     };
 
+    let word_xs: Option<Vec<f32>> = if single_line && use_ink_metrics {
+        ui.raw_attrs.get("word_xs").and_then(|s| {
+            let vals: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            let words: Vec<&str> = txt.split(' ').collect();
+            if vals.len() >= 2 && vals.len() == words.len() && words.iter().all(|w| !w.is_empty()) {
+                Some(vals)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let letter_spacing_attr = if single_line
+        && word_xs.is_none()
+        && !has_tnum
+        && let (Some(ix0), Some(ix1), Some(gm)) = (ink_min_x, ink_max_x, glyph_metrics)
+        && gm.char_count >= 10
+        && gm.ink_span_px > 40.0
+    {
+        // Compensate for FreeType hintslight integer advances vs unhinted SVG glyph advances on
+        // longer UI strings so start, middle, and end stay locked to the real screenshot!
+        let real_span = (ix1 - ix0 + 1.0).max(0.0);
+        let delta = real_span - gm.ink_span_px;
+        if delta.abs() >= 1.5 && delta.abs() <= real_span * 0.12 {
+            let ls = delta / (gm.char_count - 1) as f32;
+            format!(r#" letter-spacing="{ls:.4}""#)
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     let clip_attr = defs
         .and_then(|d| {
             parse_node_clip(ui).and_then(|(x, y, w, h, r)| d.lookup_clip(x, y, w, h, r))
@@ -729,20 +793,50 @@ fn emit_text_element(
         .map(|cid| format!(r#" clip-path="url(#{cid})""#))
         .unwrap_or_default();
 
-    let lines: Vec<&str> = txt.lines().collect();
     // Use xml:space="preserve" so leading/trailing spaces between adjacent styled runs (e.g. terminals)
     // are never collapsed by SVG parsers!
-    if lines.len() <= 1 {
-        let baseline_y = if ui.style.provenance == StyleProvenance::ExactDom || is_chrome_layer {
+    if single_line {
+        let baseline_y = if let (Some(iy0), Some(iy1), Some(gm)) = (ink_min_y, ink_max_y, glyph_metrics) {
+            // Exact sub-pixel baseline derived from measured strong-core screen ink rows [iy0..=iy1]
+            // and true TTF glyph outline bounds [min_y_px..=max_y_px].
+            let y_from_top = b.y + iy0 + gm.max_y_px;
+            let y_from_bot = b.y + iy1 + 1.0 + gm.min_y_px;
+            0.5 * (y_from_top + y_from_bot)
+        } else if ui.style.provenance == StyleProvenance::ExactDom || is_chrome_layer {
             let line_box = b.height.min(fs * 1.45);
             let vpad = ((b.height - line_box).max(0.0)) * 0.5;
             b.y + vpad + (line_box * ascender_ratio).floor()
         } else {
-            // Native GTK/Qt widget boxes center cap-height vertically inside `b.height`
-            // (empirical best match across Inkscape/Adwaita Sans: `0.5 * h + 0.37 * fs`).
             b.y + (b.height * 0.5 + fs * 0.37).round()
         };
-        if let Some(split_idx) = ui
+        if let Some(ref wxs) = word_xs {
+            // Single editable `<text>` with exact per-word `<tspan x="...">` anchors matching the
+            // real hinted screen positions of every word (eliminates mid-sentence hinting drift!).
+            let words: Vec<&str> = txt.split(' ').collect();
+            let _ = write!(
+                out,
+                r#"    <text id="{id}-text" xml:space="preserve" y="{baseline_y:.2}" text-anchor="start" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.3}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>"#
+            );
+            for (idx, (&word, &wx_rel)) in words.iter().zip(wxs.iter()).enumerate() {
+                let w_lsb = font_embed::measure_text_glyph_metrics(
+                    fam_effective,
+                    fw,
+                    ui.style.italic,
+                    word,
+                    fs,
+                )
+                .map(|m| m.first_lsb_px)
+                .unwrap_or(0.0);
+                let wx = b.x + wx_rel + 0.25 - w_lsb;
+                let suffix = if idx + 1 < words.len() { " " } else { "" };
+                let _ = write!(
+                    out,
+                    r#"<tspan x="{wx:.2}">{}{suffix}</tspan>"#,
+                    escape_xml(word)
+                );
+            }
+            let _ = writeln!(out, "</text>");
+        } else if let Some(split_idx) = ui
             .raw_attrs
             .get("url_domain_end")
             .and_then(|s| s.parse::<usize>().ok())
@@ -756,12 +850,12 @@ fn emit_text_element(
             let dim = escape_xml(dim_hex);
             let _ = writeln!(
                 out,
-                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.3}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{dom_part}<tspan fill="{dim}">{path_part}</tspan></text>"#
+                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.2}" y="{baseline_y:.2}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.3}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{letter_spacing_attr}{fvs_attr}{clip_attr}>{dom_part}<tspan fill="{dim}">{path_part}</tspan></text>"#
             );
         } else {
             let _ = writeln!(
                 out,
-                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.3}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{}</text>"#,
+                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.2}" y="{baseline_y:.2}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.3}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{letter_spacing_attr}{fvs_attr}{clip_attr}>{}</text>"#,
                 escape_xml(txt)
             );
         }

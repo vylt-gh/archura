@@ -300,51 +300,154 @@ fn render_chrome_text(ui: &UiNode, out: &mut String) {
             .font_family
             .as_deref()
             .unwrap_or("Adwaita Sans, Noto Sans, sans-serif");
-        let mut style = format!(
-            "left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{};font-family:{};font-size:{:.3}px;font-weight:{};text-align:{align};",
-            b.x,
-            b.y,
-            b.width,
-            b.height,
-            fg.to_css(),
-            format_css_font_stack(fam),
-            ui.style.font_size,
-            ui.style.font_weight
-        );
-        if ui.style.italic {
-            style.push_str("font-style:italic;");
-        }
-        if ui.raw_attrs.get("tabular_nums").map(String::as_str) == Some("1") {
-            style.push_str("font-variant-numeric:tabular-nums;font-feature-settings:'tnum' 1;");
-        }
+        let fs = ui.style.font_size;
+        let fw = ui.style.font_weight;
+        let has_tnum = ui.raw_attrs.get("tabular_nums").map(String::as_str) == Some("1");
         let is_single_line = !txt.contains('\n');
         let is_chrome_layer = ui.raw_attrs.get("chrome_layer").map(String::as_str) == Some("1");
-        if is_single_line {
-            style.push_str("display:flex;align-items:center;line-height:1;white-space:pre;overflow:visible;");
-            match ui.style.text_align {
-                TextAlign::Center => style.push_str("justify-content:center;"),
-                TextAlign::Right => style.push_str("justify-content:flex-end;"),
-                TextAlign::Left => {
-                    if let Some(ix) = ui
-                        .raw_attrs
-                        .get("ink_min_x")
-                        .and_then(|s| s.parse::<f32>().ok())
-                        && !is_chrome_layer
-                    {
-                        let _ = write!(style, "padding-left:{ix:.1}px;");
-                    } else if matches!(ui.role, Role::Button | Role::Input)
-                        && ui.style.provenance != archura_core::StyleProvenance::ExactDom
-                    {
-                        style.push_str("padding-left:6px;");
+        let use_ink_metrics = is_single_line
+            && !is_chrome_layer
+            && ui.style.provenance != archura_core::StyleProvenance::ExactDom;
+        let ink_min_x = use_ink_metrics
+            .then(|| ui.raw_attrs.get("ink_min_x").and_then(|s| s.parse::<f32>().ok()))
+            .flatten();
+        let ink_max_x = use_ink_metrics
+            .then(|| ui.raw_attrs.get("ink_max_x").and_then(|s| s.parse::<f32>().ok()))
+            .flatten();
+        let ink_min_y = use_ink_metrics
+            .then(|| ui.raw_attrs.get("ink_min_y").and_then(|s| s.parse::<f32>().ok()))
+            .flatten();
+        let ink_max_y = use_ink_metrics
+            .then(|| ui.raw_attrs.get("ink_max_y").and_then(|s| s.parse::<f32>().ok()))
+            .flatten();
+        let glyph_metrics = if ink_min_x.is_some() || ink_min_y.is_some() {
+            font_embed::measure_text_glyph_metrics(fam, fw, ui.style.italic, txt, fs)
+        } else {
+            None
+        };
+
+        let word_xs: Option<Vec<f32>> = if use_ink_metrics {
+            ui.raw_attrs.get("word_xs").and_then(|s| {
+                let vals: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                let words: Vec<&str> = txt.split(' ').collect();
+                if vals.len() >= 2
+                    && vals.len() == words.len()
+                    && words.iter().all(|w| !w.is_empty())
+                {
+                    Some(vals)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut style = if let (Some(ix), Some(iy0), Some(iy1), Some(gm)) =
+            (ink_min_x, ink_min_y, ink_max_y, glyph_metrics)
+        {
+            let raw_tx = b.x + ix + 0.65 - gm.first_lsb_px;
+            let tx = if ix <= 0.5 && b.x <= 0.5 {
+                raw_tx.max(0.0)
+            } else {
+                raw_tx
+            };
+            let baseline_y = 0.5 * ((b.y + iy0 + gm.max_y_px) + (b.y + iy1 + 1.0 + gm.min_y_px));
+            // In CSS `line-height:1`, Blink places the baseline at `top + (fs + asc + desc)/2`
+            // (calibrated +0.25px on Linux Skia/HarfBuzz); `transform:translateZ(0)` forces crisp
+            // grayscale AA matching GTK3/Qt/Inkscape instead of RGB subpixel LCD fringes.
+            let top_y = baseline_y - 0.5 * (fs + gm.ascender_px + gm.descender_px) + 0.25;
+            let left_anchor = if word_xs.is_some() { b.x } else { tx };
+            let mut s = format!(
+                "left:{left_anchor:.2}px;top:{top_y:.2}px;color:{};font-family:{};font-size:{fs:.3}px;font-weight:{fw};line-height:1;white-space:pre;overflow:visible;transform:translateZ(0);-webkit-font-smoothing:antialiased;",
+                fg.to_css(),
+                format_css_font_stack(fam),
+            );
+            if word_xs.is_none()
+                && !has_tnum
+                && let Some(ix1) = ink_max_x
+                && gm.char_count >= 10
+                && gm.ink_span_px > 40.0
+            {
+                let real_span = (ix1 - ix + 1.0).max(0.0);
+                let delta = real_span - gm.ink_span_px;
+                if delta.abs() >= 1.5 && delta.abs() <= real_span * 0.12 {
+                    let ls = delta / (gm.char_count - 1) as f32;
+                    let _ = write!(s, "letter-spacing:{ls:.4}px;");
+                }
+            }
+            s
+        } else {
+            let mut s = format!(
+                "left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{};font-family:{};font-size:{fs:.3}px;font-weight:{fw};text-align:{align};",
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                fg.to_css(),
+                format_css_font_stack(fam),
+            );
+            if is_single_line {
+                s.push_str("display:flex;align-items:center;line-height:1;white-space:pre;overflow:visible;-webkit-font-smoothing:antialiased;");
+                match ui.style.text_align {
+                    TextAlign::Center => s.push_str("justify-content:center;"),
+                    TextAlign::Right => s.push_str("justify-content:flex-end;"),
+                    TextAlign::Left => {
+                        if let Some(ix) = ink_min_x {
+                            let lsb = glyph_metrics.map(|m| m.first_lsb_px).unwrap_or(0.0);
+                            let pad = (ix - lsb).max(0.0);
+                            let _ = write!(s, "padding-left:{pad:.2}px;");
+                        } else if matches!(ui.role, Role::Button | Role::Input)
+                            && ui.style.provenance != archura_core::StyleProvenance::ExactDom
+                        {
+                            s.push_str("padding-left:6px;");
+                        }
                     }
                 }
             }
-            let _ = writeln!(
-                out,
-                "  <div class=\"n\" data-role=\"{}\" style=\"{style}\">{}</div>",
-                ui.role.label(),
-                escape_xml(txt)
-            );
+            s
+        };
+        if ui.style.italic {
+            style.push_str("font-style:italic;");
+        }
+        if has_tnum {
+            style.push_str("font-variant-numeric:tabular-nums;font-feature-settings:'tnum' 1;");
+        }
+        if is_single_line {
+            if let Some(ref wxs) = word_xs {
+                let words: Vec<&str> = txt.split(' ').collect();
+                let mut inner = String::new();
+                for (idx, (&word, &wx_rel)) in words.iter().zip(wxs.iter()).enumerate() {
+                    let w_lsb = font_embed::measure_text_glyph_metrics(
+                        fam,
+                        fw,
+                        ui.style.italic,
+                        word,
+                        fs,
+                    )
+                    .map(|m| m.first_lsb_px)
+                    .unwrap_or(0.0);
+                    let dx = wx_rel + 0.65 - w_lsb;
+                    let suffix = if idx + 1 < words.len() { " " } else { "" };
+                    let _ = write!(
+                        inner,
+                        "<span style=\"position:absolute;left:{dx:.2}px;top:0;\">{}{suffix}</span>",
+                        escape_xml(word)
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "  <div class=\"n\" data-role=\"{}\" style=\"{style}\">{inner}</div>",
+                    ui.role.label(),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  <div class=\"n\" data-role=\"{}\" style=\"{style}\">{}</div>",
+                    ui.role.label(),
+                    escape_xml(txt)
+                );
+            }
         } else {
             let _ = writeln!(
                 out,

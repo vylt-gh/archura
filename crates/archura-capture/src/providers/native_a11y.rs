@@ -545,6 +545,8 @@ pub mod linux_atspi {
 
             if atspi_role == AtspiRole::SpinButton {
                 node.raw_attrs.insert("archura_spinbutton".into(), "1".into());
+            } else if atspi_role == AtspiRole::ComboBox {
+                node.raw_attrs.insert("archura_combobox".into(), "1".into());
             }
             if role == Role::Button
                 && node.text.is_none()

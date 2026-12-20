@@ -504,15 +504,15 @@ mod tests {
         doc.root.children.extend([readout, chrome_lbl]);
 
         let svg_out = svg::render_svg(&doc);
-        assert!(svg_out.contains(r#"id="num-text""#) && svg_out.contains(r#"x="27.0""#), "expected ink_min_x applied once for native text:\n{svg_out}");
+        assert!(svg_out.contains(r#"id="num-text""#) && (svg_out.contains(r#"x="26.63""#) || svg_out.contains(r#"x="27.25""#)), "expected ink_min_x minus first-glyph lsb applied once for native text:\n{svg_out}");
         assert!(svg_out.contains(r#"font-size="13.333""#), "expected full font-size precision");
         assert!(svg_out.contains("font-feature-settings:'tnum' 1;"), "expected OpenType tabular figures in SVG");
-        assert!(svg_out.contains(r#"id="chr-text""#) && svg_out.contains(r#"x="120.0""#), "chrome_layer must ignore ink_min_x to prevent double-shift:\n{svg_out}");
+        assert!(svg_out.contains(r#"id="chr-text""#) && svg_out.contains(r#"x="120.00""#), "chrome_layer must ignore ink_min_x to prevent double-shift:\n{svg_out}");
 
         let html_out = html::render_html(&doc);
         assert!(html_out.contains("font-variant-numeric:tabular-nums;font-feature-settings:'tnum' 1;"), "expected tabular-nums in HTML");
-        assert!(html_out.contains("padding-left:7.0px;"), "expected ink_min_x padding-left on native text in HTML");
-        assert!(!html_out.contains("padding-left:12.0px;"), "chrome_layer must ignore ink_min_x in HTML");
+        assert!(html_out.contains("padding-left:6.38px;") || html_out.contains("padding-left:7.00px;"), "expected ink_min_x minus lsb padding-left on native text in HTML");
+        assert!(!html_out.contains("padding-left:12.0"), "chrome_layer must ignore ink_min_x in HTML");
         assert!(html_out.contains("display:flex;align-items:center;line-height:1;white-space:pre;overflow:visible;"), "expected single-line flex centering without pb=1");
         assert!(!html_out.contains("padding-bottom:1px;"), "must not regress vertical alignment with padding-bottom:1px");
     }

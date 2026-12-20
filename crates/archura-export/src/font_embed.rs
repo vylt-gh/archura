@@ -3,16 +3,35 @@ use base64::Engine as _;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
 struct CachedFontFile {
     mime: &'static str,
     format: &'static str,
     b64: String,
+    raw_bytes: Arc<Vec<u8>>,
     ascender_ratio: Option<f32>,
     has_wght: bool,
     opsz_range: Option<(f32, f32)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TextGlyphMetrics {
+    /// Left sidebearing of the first non-whitespace glyph in CSS px (`x_min / upm * fs`).
+    pub first_lsb_px: f32,
+    /// Highest glyph ink top above the baseline across the string in CSS px (`max_y / upm * fs`).
+    pub max_y_px: f32,
+    /// Lowest glyph ink bottom relative to the baseline across the string in CSS px (<= 0 for descenders).
+    pub min_y_px: f32,
+    /// Unhinted ink width from first glyph's left ink edge to last glyph's right ink edge in CSS px.
+    pub ink_span_px: f32,
+    /// Font typographic/hhea ascender in CSS px.
+    pub ascender_px: f32,
+    /// Font typographic/hhea descender in CSS px (typically negative).
+    pub descender_px: f32,
+    /// Total character count (used for `letter-spacing` delta distribution).
+    pub char_count: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -709,10 +728,113 @@ fn load_font_file_from_path(path: &PathBuf) -> Option<CachedFontFile> {
         mime,
         format,
         b64,
+        raw_bytes: Arc::new(bytes),
         ascender_ratio,
         has_wght,
         opsz_range,
     })
+}
+
+/// Measures exact unhinted outline metrics for `text` at `font_size` using the resolved local
+/// TTF/OTF binary via `ttf-parser`. Used by SVG/HTML exporters to align measured screen ink boxes
+/// (`ink_min_x`, `ink_max_x`, `ink_min_y`, `ink_max_y`) to sub-pixel glyph origins & baselines.
+pub fn measure_text_glyph_metrics(
+    font_stack: &str,
+    weight: u16,
+    italic: bool,
+    text: &str,
+    font_size: f32,
+) -> Option<TextGlyphMetrics> {
+    if text.is_empty() || font_size <= 0.0 {
+        return None;
+    }
+    let cached = resolve_cached_font_for_stack(font_stack, weight, italic)?;
+    let face = ttf_parser::Face::parse(&cached.raw_bytes, 0).ok()?;
+    let upm = face.units_per_em() as f32;
+    if upm <= 1.0 {
+        return None;
+    }
+    let scale = font_size / upm;
+
+    let mut pen_x = 0.0f32;
+    let mut first_ink_x: Option<f32> = None;
+    let mut last_ink_x = 0.0f32;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut char_count = 0usize;
+
+    for ch in text.chars() {
+        char_count += 1;
+        let Some(gid) = face.glyph_index(ch) else {
+            pen_x += font_size * 0.5;
+            continue;
+        };
+        let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
+        if let Some(bb) = face.glyph_bounding_box(gid) {
+            let x0 = pen_x + bb.x_min as f32 * scale;
+            let x1 = pen_x + bb.x_max as f32 * scale;
+            let y0 = bb.y_min as f32 * scale;
+            let y1 = bb.y_max as f32 * scale;
+            if first_ink_x.is_none() {
+                first_ink_x = Some(x0);
+            }
+            if x1 > last_ink_x {
+                last_ink_x = x1;
+            }
+            if y1 > max_y {
+                max_y = y1;
+            }
+            if y0 < min_y {
+                min_y = y0;
+            }
+        }
+        pen_x += adv;
+    }
+
+    let first_lsb_px = first_ink_x?;
+    if !max_y.is_finite() || !min_y.is_finite() {
+        return None;
+    }
+    let ink_span_px = (last_ink_x - first_lsb_px).max(0.0);
+    let ascender_px = face.ascender() as f32 * scale;
+    let descender_px = face.descender() as f32 * scale;
+
+    Some(TextGlyphMetrics {
+        first_lsb_px,
+        max_y_px: max_y,
+        min_y_px: min_y,
+        ink_span_px,
+        ascender_px,
+        descender_px,
+        char_count,
+    })
+}
+
+fn resolve_cached_font_for_stack(
+    font_stack: &str,
+    weight: u16,
+    italic: bool,
+) -> Option<CachedFontFile> {
+    let parts: Vec<&str> = font_stack
+        .split(',')
+        .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for &fam in &parts {
+        let lower = fam.to_ascii_lowercase();
+        if is_generic_css_family(&lower) {
+            if let Some((_, cached)) =
+                resolve_and_load_generic_font(map_generic_to_fc(&lower).unwrap_or("sans-serif"), weight, italic)
+            {
+                return Some(cached);
+            }
+            continue;
+        }
+        if let Some(cached) = resolve_and_load_local_font(fam, weight, italic) {
+            return Some(cached);
+        }
+    }
+    resolve_and_load_generic_font("sans-serif", weight, italic).map(|(_, c)| c)
 }
 
 fn resolve_font_path(family: &str, weight: u16, italic: bool) -> Option<PathBuf> {

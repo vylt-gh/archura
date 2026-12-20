@@ -425,37 +425,95 @@ fn capture_composite_region(
                 ),
             );
 
-            // Insert cleaned `__chrome__` background inside this window's group first
+            // Insert cleaned `__chrome__` background inside this window's group first.
+            // When `__chrome__` is present, emit ONLY the leaf vector text nodes (and redacted
+            // boxes) on top — matching single-window `svg.rs` so opaque AT-SPI2 panel/scrollarea
+            // `<rect>`s and duplicate icon crops never paint over tabs, icons, or rounded inputs!
             if let Some(chrome_png) = merged_assets.remove(archura_core::CHROME_ASSET_ID) {
                 let caid = format!("{prefix}chrome");
+                let chrome_b64 = base64::engine::general_purpose::STANDARD.encode(&chrome_png);
                 assets.insert(caid.clone(), chrome_png);
                 let mut cnode = UiNode::new(caid.clone(), Role::Image, local_client);
                 cnode.source = ContentSource::HybridImage { asset_id: caid };
                 cnode.raw_attrs.insert("object_fit".into(), "fill".into());
                 win_group.children.push(cnode);
-            }
-            for (aid, bytes) in merged_assets {
-                if aid != archura_core::PREVIEW_ASSET_ID {
-                    assets.insert(format!("{prefix}{aid}"), bytes);
-                }
-            }
-            remap_composite_subtree(
-                &mut merged_root,
-                &prefix,
-                local_client.x,
-                local_client.y,
-            );
-            win_group.children.extend(merged_root.children);
-            root.children.push(win_group);
 
-            // HTML: native desktop app window pixels preserve exact toolkit rendering & occlude lower windows
-            if let Ok(png) = pixels::encode_png_fast(&win_px) {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                let mut text_leaves = Vec::new();
+                collect_chrome_text_leaves(merged_root, &mut text_leaves);
+                for leaf in &mut text_leaves {
+                    remap_composite_subtree(leaf, &prefix, local_client.x, local_client.y);
+                }
+                win_group.children.extend(text_leaves);
+
+                // HTML: use exact cleaned chrome image (or raw window pixels fallback)
                 html_layers.push_str(&format!(
-                    "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;pointer-events:none;\"/>",
+                    "<img src=\"data:image/png;base64,{chrome_b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;pointer-events:none;\"/>",
                     local_client.x, local_client.y, local_client.width, local_client.height
                 ));
+                // Overlay selectable text nodes in composite HTML as well
+                for leaf in win_group.children.iter().skip(1) {
+                    if let Some(txt) = leaf.display_text()
+                        && !leaf.bounds.is_empty()
+                    {
+                        let fg = leaf
+                            .style
+                            .fg_color
+                            .unwrap_or(archura_core::Color::rgb(236, 238, 245))
+                            .to_css();
+                        let fam = leaf
+                            .style
+                            .font_family
+                            .as_deref()
+                            .unwrap_or("Adwaita Sans, Noto Sans, sans-serif")
+                            .replace('"', "'");
+                        let esc = txt
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        let pad_l = leaf
+                            .raw_attrs
+                            .get("ink_min_x")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .map(|ix| format!("padding-left:{ix:.1}px;"))
+                            .unwrap_or_default();
+                        let tnum = if leaf.raw_attrs.get("tabular_nums").map(String::as_str) == Some("1") {
+                            "font-variant-numeric:tabular-nums;font-feature-settings:'tnum' 1;"
+                        } else {
+                            ""
+                        };
+                        html_layers.push_str(&format!(
+                            "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam};font-size:{:.3}px;font-weight:{};display:flex;align-items:center;line-height:1;white-space:pre;overflow:visible;{pad_l}{tnum}\">{esc}</div>",
+                            leaf.bounds.x,
+                            leaf.bounds.y,
+                            leaf.bounds.width,
+                            leaf.bounds.height,
+                            leaf.style.font_size,
+                            leaf.style.font_weight,
+                        ));
+                    }
+                }
+            } else {
+                for (aid, bytes) in merged_assets {
+                    if aid != archura_core::PREVIEW_ASSET_ID {
+                        assets.insert(format!("{prefix}{aid}"), bytes);
+                    }
+                }
+                remap_composite_subtree(
+                    &mut merged_root,
+                    &prefix,
+                    local_client.x,
+                    local_client.y,
+                );
+                win_group.children.extend(merged_root.children);
+                if let Ok(png) = pixels::encode_png_fast(&win_px) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                    html_layers.push_str(&format!(
+                        "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;pointer-events:none;\"/>",
+                        local_client.x, local_client.y, local_client.width, local_client.height
+                    ));
+                }
             }
+            root.children.push(win_group);
             continue;
         }
 
@@ -556,6 +614,30 @@ fn capture_composite_region(
     }
     doc.assets = assets;
     Ok(doc)
+}
+
+fn collect_chrome_text_leaves(node: UiNode, out: &mut Vec<UiNode>) {
+    if node.states.redacted && !node.bounds.is_empty() {
+        let mut r = node;
+        r.children.clear();
+        out.push(r);
+        return;
+    }
+    if !node.is_pixel_backed()
+        && node.children.is_empty()
+        && !node.bounds.is_empty()
+        && node.display_text().is_some()
+    {
+        let mut leaf = node;
+        leaf.style.bg_color = None;
+        leaf.style.border_color = None;
+        leaf.style.border_width = 0.0;
+        out.push(leaf);
+        return;
+    }
+    for ch in node.children {
+        collect_chrome_text_leaves(ch, out);
+    }
 }
 
 fn remap_composite_subtree(node: &mut UiNode, prefix: &str, dx: f32, dy: f32) {
@@ -1113,8 +1195,11 @@ fn append_chrome_strip(
                         leaf.bounds.x += ix;
                         leaf.bounds.width -= ix;
                     }
-                    // `ink_min_x` is now baked into `leaf.bounds.x`; remove so exporters never double-shift it.
+                    // `ink_*` is now baked into `leaf.bounds.x`; remove so exporters never double-shift it.
                     leaf.raw_attrs.remove("ink_min_x");
+                    leaf.raw_attrs.remove("ink_max_x");
+                    leaf.raw_attrs.remove("ink_min_y");
+                    leaf.raw_attrs.remove("ink_max_y");
                     // Detect authentic two-tone omnibox styling (brighter domain + dimmer path) on URL bars
                     let two_tone = if leaf.role == archura_core::Role::Input {
                         chrome_vector::detect_url_two_tone(strip_img, raw_px_bounds, &txt)
@@ -1449,5 +1534,28 @@ mod tests {
 
         assert_eq!(clean_chromium_tab_title("New Tab - Memory usage - 157 MB"), "New Tab");
         assert_eq!(clean_chromium_tab_title("CAUGHT YOU. - YouTube - Pinned - Audio playing"), "CAUGHT YOU. - YouTube");
+    }
+
+    #[test]
+    fn composite_chrome_leaves_strip_opaque_panels_and_clear_text_backgrounds() {
+        let mut root = UiNode::new("root", Role::Window, Rect::new(0.0, 0.0, 500.0, 400.0));
+        let mut panel = UiNode::new("p1", Role::Panel, Rect::new(0.0, 0.0, 500.0, 400.0));
+        panel.style.bg_color = Some(archura_core::Color::rgb(44, 44, 44));
+        let mut icon = UiNode::new("i1", Role::Image, Rect::new(10.0, 10.0, 20.0, 20.0));
+        icon.source = ContentSource::HybridImage { asset_id: "asset-1".into() };
+        let mut cell = UiNode::new("c1", Role::TableCell, Rect::new(40.0, 10.0, 200.0, 22.0));
+        cell.text = Some("dom-layers".into());
+        cell.style.bg_color = Some(archura_core::Color::rgb(48, 48, 48));
+        cell.style.border_color = Some(archura_core::Color::rgb(27, 27, 27));
+        cell.style.border_width = 1.0;
+        panel.children.extend([icon, cell]);
+        root.children.push(panel);
+
+        let mut leaves = Vec::new();
+        collect_chrome_text_leaves(root, &mut leaves);
+        assert_eq!(leaves.len(), 1, "only leaf text nodes must remain over composite chrome");
+        assert_eq!(leaves[0].id, "c1");
+        assert_eq!(leaves[0].style.bg_color, None, "text leaf bg_color must be cleared so no opaque rect paints over chrome");
+        assert_eq!(leaves[0].style.border_color, None);
     }
 }
