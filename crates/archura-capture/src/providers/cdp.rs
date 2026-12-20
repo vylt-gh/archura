@@ -1,4 +1,6 @@
-use super::web_snapshot::{WebSnapshotPayload, build_eval_expression, snapshot_to_result};
+use super::web_snapshot::{
+    WebSnapshotPayload, build_eval_expression, inline_pending_assets, snapshot_to_result,
+};
 use super::{DomCaptureResult, DomProvider};
 use crate::compositor::WindowTarget;
 use anyhow::{Context, Result, bail};
@@ -414,8 +416,9 @@ impl DomProvider for CdpProvider {
 
             if let Some(page) = matched
                 && let Some(ws_url) = page.ws_url.as_deref()
-                && let Ok((snap, platform_fonts)) = eval_snapshot_via_cdp(ws_url, crop_in_window)
+                && let Ok((mut snap, platform_fonts)) = eval_snapshot_via_cdp(ws_url, crop_in_window)
             {
+                inline_pending_assets(&mut snap);
                 let url = if snap.url.is_empty() {
                     None
                 } else {

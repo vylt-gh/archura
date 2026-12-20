@@ -556,7 +556,12 @@ fn emit_run_vector_fg(
         *seq += 1;
         let nid = format!("t-{seq}");
         let x = origin_x + start_col as f32 * cell_w;
-        let rw = (buf.chars().count() as f32 * cell_w).max(cell_w);
+        let text_cols: usize = if buf.chars().count() == run.text.chars().count() {
+            run.cols
+        } else {
+            buf.chars().map(char_display_width).sum()
+        };
+        let rw = (text_cols.max(1) as f32 * cell_w).max(cell_w);
         let mut node = UiNode::new(nid.clone(), Role::Text, Rect::new(x, y, rw, line_h));
         node.dom_id = Some(nid);
         node.tag = Some("span".into());
@@ -616,7 +621,13 @@ fn emit_run_vector_fg(
         }
     };
 
+    let single_text_run = !run.text.chars().any(|c| box_block_rect(c, cell_w, line_h).is_some());
     for ch in run.text.chars() {
+        let ch_w = if single_text_run && run.text.chars().count() == 1 {
+            run.cols.max(char_display_width(ch))
+        } else {
+            char_display_width(ch)
+        };
         if box_block_rect(ch, cell_w, line_h).is_some() {
             flush_text(&mut text_buf, text_start_col, seq, out);
             match active_block {
@@ -635,7 +646,7 @@ fn emit_run_vector_fg(
             }
             text_buf.push(ch);
         }
-        cur_col += 1;
+        cur_col += ch_w;
     }
 
     flush_text(&mut text_buf, text_start_col, seq, out);
@@ -676,7 +687,9 @@ fn parse_ansi_line(line: &str, theme: &TerminalTheme, fill_to_cols: usize) -> Ve
         } else {
             (fg, bg)
         };
-        let span_cols = end_col.saturating_sub(run_start_col).max(current.chars().count());
+        let span_cols = end_col
+            .saturating_sub(run_start_col)
+            .max(current.chars().map(char_display_width).sum());
         runs.push(StyledRun {
             col: run_start_col,
             cols: span_cols,
@@ -758,18 +771,49 @@ fn parse_ansi_line(line: &str, theme: &TerminalTheme, fill_to_cols: usize) -> Ve
                 let osc = &line[payload_start..payload_end];
                 // Kitty OSC 66 Text Sizing Protocol: `\x1b]66;<meta>;<text>\x07`
                 // Used by modern TUIs (OpenCode, etc.) to set exact cell widths for symbols like `—`, `•`, `▼`, `×`, `·`!
+                // Flush before and after so explicit `w=N` width stays isolated on its own StyledRun.
                 if let Some(rest) = osc.strip_prefix("66;")
                     && let Some((meta, text)) = rest.split_once(';')
                     && !text.is_empty()
                 {
-                    if current.is_empty() {
-                        run_start_col = col;
-                    }
+                    flush(
+                        &mut runs,
+                        &mut current,
+                        run_start_col,
+                        col,
+                        fg,
+                        bg,
+                        bold,
+                        dim,
+                        italic,
+                        underline,
+                        reverse,
+                        theme,
+                    );
                     let explicit_w = meta.split(':').find_map(|kv| {
                         kv.strip_prefix("w=").and_then(|v| v.parse::<usize>().ok())
                     });
+                    let w = explicit_w
+                        .unwrap_or_else(|| text.chars().map(char_display_width).sum())
+                        .max(1);
+                    run_start_col = col;
                     current.push_str(text);
-                    col += explicit_w.unwrap_or_else(|| text.chars().count()).max(1);
+                    col += w;
+                    flush(
+                        &mut runs,
+                        &mut current,
+                        run_start_col,
+                        col,
+                        fg,
+                        bg,
+                        bold,
+                        dim,
+                        italic,
+                        underline,
+                        reverse,
+                        theme,
+                    );
+                    run_start_col = col;
                 }
                 i = j;
                 continue;
@@ -789,7 +833,7 @@ fn parse_ansi_line(line: &str, theme: &TerminalTheme, fill_to_cols: usize) -> Ve
             col += spaces;
         } else if !ch.is_control() {
             current.push(ch);
-            col += 1;
+            col += char_display_width(ch);
         }
         i += ch.len_utf8();
     }
@@ -1021,6 +1065,88 @@ fn xterm_256(n: u8, theme: &TerminalTheme) -> Color {
     Color::rgb(map(r), map(g), map(b))
 }
 
+fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    // Zero-width combining marks, joiners, variation selectors, BOM
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth + Emoji Presentation blocks (2 terminal cells)
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x2E80..=0x303E
+            | 0x3040..=0x3247
+            | 0x3250..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F1E6..=0x1F1FF
+            | 0x1F201..=0x1F251
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x323AF
+    ) {
+        return 2;
+    }
+    1
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1081,5 +1207,27 @@ mod tests {
         assert_eq!(cropped.width, 400.0);
         assert_eq!(cropped.height, 100.0);
         assert!(cropped.dom_html.as_deref().unwrap().contains("overflow:hidden"));
+    }
+
+    #[test]
+    fn wide_unicode_and_osc66_align_subsequent_box_borders() {
+        let theme = TerminalTheme::default();
+        let raw = "🔥│\n日本│\n\x1b]66;w=2;—\x07│";
+        let res = ansi_to_dom_with_grid(raw, "kitty", &theme, 800.0, 200.0, Some((80, 10)), None);
+        // cell_w = floor(800 / 80) = 10.0, light_x = floor((10 - 1) / 2) = 4.0
+        let borders: Vec<f32> = res
+            .root
+            .children
+            .iter()
+            .filter(|n| n.id.starts_with("bx-"))
+            .map(|n| n.bounds.x)
+            .collect();
+        assert_eq!(borders.len(), 3, "expected 3 vertical border rects, got {borders:?}");
+        // Row 0: 🔥 (2 cols) -> border at col 2 -> x = 24.0
+        assert!((borders[0] - 24.0).abs() < 0.1, "expected 🔥 border at 24.0, got {}", borders[0]);
+        // Row 1: 日本 (4 cols) -> border at col 4 -> x = 44.0
+        assert!((borders[1] - 44.0).abs() < 0.1, "expected 日本 border at 44.0, got {}", borders[1]);
+        // Row 2: OSC 66 w=2 -> border at col 2 -> x = 24.0
+        assert!((borders[2] - 24.0).abs() < 0.1, "expected OSC 66 w=2 border at 24.0, got {}", borders[2]);
     }
 }

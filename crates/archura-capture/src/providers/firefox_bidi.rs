@@ -1,4 +1,6 @@
-use super::web_snapshot::{WebSnapshotPayload, build_eval_expression, snapshot_to_result};
+use super::web_snapshot::{
+    WebSnapshotPayload, build_eval_expression, inline_pending_assets, snapshot_to_result,
+};
 use super::{DomCaptureResult, DomProvider};
 use crate::compositor::WindowTarget;
 use anyhow::{Context, Result, bail};
@@ -190,10 +192,11 @@ impl DomProvider for FirefoxBidiProvider {
     ) -> Result<Option<DomCaptureResult>> {
         let ports = discover_firefox_bidi_ports();
         for port in ports {
-            if let Ok(snap) = eval_via_bidi(port, &target.title, crop_in_window) {
+            if let Ok(mut snap) = eval_via_bidi(port, &target.title, crop_in_window) {
                 if snap.outside_viewport {
                     return Ok(None);
                 }
+                inline_pending_assets(&mut snap);
                 let url = if snap.url.is_empty() {
                     None
                 } else {

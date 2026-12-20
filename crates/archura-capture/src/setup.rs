@@ -429,7 +429,7 @@ fn setup_electron_cdp_overrides(apps: &[(&ElectronAppSpec, PathBuf)]) -> Result<
     for (spec, sys_path) in apps {
         let content = std::fs::read_to_string(sys_path)?;
         let flags = format!(
-            "--remote-debugging-port={} --remote-allow-origins=* --force-renderer-accessibility",
+            "--remote-debugging-port={} --force-renderer-accessibility",
             spec.cdp_port
         );
         let mut out_lines = Vec::new();
