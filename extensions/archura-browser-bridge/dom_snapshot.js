@@ -19,6 +19,10 @@
   const dpr = window.devicePixelRatio || 1;
 
   let crop = { x: 0, y: 0, width: vw, height: vh };
+  let chromePadLeft = 0;
+  let chromePadTop = 0;
+  let totalWidth = vw;
+  let totalHeight = vh;
   if (cropArg && cropArg.width > 1 && cropArg.height > 1) {
     if (cropArg.window_relative) {
       // Exact physical->CSS viewport mapping supporting fractional HiDPI (e.g. 1.5x) AND
@@ -27,23 +31,44 @@
       const winH = cropArg.window_height || (vh * dpr);
       const leftChromePx = Math.max(0, winW - vw * dpr);
       const topChromePx = Math.max(0, winH - vh * dpr);
-      const cx = Math.max(0, Math.min(vw - 1, (cropArg.x - leftChromePx) / dpr));
-      const cy = Math.max(0, Math.min(vh - 1, (cropArg.y - topChromePx) / dpr));
+      const rawLeft = (cropArg.x - leftChromePx) / dpr;
+      const rawTop = (cropArg.y - topChromePx) / dpr;
+      const rawRight = (cropArg.x + cropArg.width - leftChromePx) / dpr;
+      const rawBottom = (cropArg.y + cropArg.height - topChromePx) / dpr;
+      // If drag box lies entirely inside browser chrome (vertical tabs / address bar), fall through to pixels/AT-SPI
+      if (rawRight <= 1 || rawBottom <= 1) {
+        return {
+          outside_viewport: true,
+          dom_html: "",
+          viewport: {
+            width: Math.max(1, cropArg.width / dpr),
+            height: Math.max(1, cropArg.height / dpr),
+            dpr: dpr,
+          },
+        };
+      }
+      chromePadLeft = Math.max(0, -rawLeft);
+      chromePadTop = Math.max(0, -rawTop);
+      const cx = Math.max(0, Math.min(vw - 1, rawLeft));
+      const cy = Math.max(0, Math.min(vh - 1, rawTop));
+      const cx2 = Math.max(cx + 1, Math.min(vw, rawRight));
+      const cy2 = Math.max(cy + 1, Math.min(vh, rawBottom));
+      totalWidth = Math.max(1, cropArg.width / dpr);
+      totalHeight = Math.max(1, cropArg.height / dpr);
       crop = {
         x: cx,
         y: cy,
-        width: Math.max(1, Math.min(vw - cx, cropArg.width / dpr)),
-        height: Math.max(1, Math.min(vh - cy, cropArg.height / dpr)),
+        width: cx2 - cx,
+        height: cy2 - cy,
       };
     } else {
       const cx = Math.max(0, Math.min(vw - 1, cropArg.x));
       const cy = Math.max(0, Math.min(vh - 1, cropArg.y));
-      crop = {
-        x: cx,
-        y: cy,
-        width: Math.max(1, Math.min(vw - cx, cropArg.width)),
-        height: Math.max(1, Math.min(vh - cy, cropArg.height)),
-      };
+      const cw = Math.max(1, Math.min(vw - cx, cropArg.width));
+      const ch = Math.max(1, Math.min(vh - cy, cropArg.height));
+      totalWidth = cw;
+      totalHeight = ch;
+      crop = { x: cx, y: cy, width: cw, height: ch };
     }
   }
 
@@ -249,8 +274,11 @@
       if (!hasBgImg && (p === "background-size" || p === "background-position" || p === "background-repeat" || p === "background-clip")) continue;
       if (!hasTransform && p === "transform-origin") continue;
       if (!isSvg && (p === "fill" || p === "stroke" || p === "stroke-width")) continue;
-      const v = cs.getPropertyValue(p);
+      let v = cs.getPropertyValue(p);
       if (!v || SKIP_DEFAULTS[p] === v) continue;
+      // Never emit raw `position:fixed` inside `.archura-page` or nested hoisted blocks so off-crop
+      // or nested fixed elements cannot escape `.archura-clip` and pin themselves to `(0, 0)`!
+      if (p === "position" && v === "fixed") v = "absolute";
       if (p === "text-decoration-color" && cs.textDecorationLine === "none") continue;
       if (p === "background-image" && v.includes("url(")) {
         const m = v.match(/url\(["']?(https?:\/\/[^"')]+)["']?\)/);
@@ -373,19 +401,9 @@
     });
   }
 
-  function cleanSvgMarkup(svgEl, rect, cs) {
-    const clone = svgEl.cloneNode(true);
-    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-    clone.setAttribute("width", String(rect.width.toFixed(1)));
-    clone.setAttribute("height", String(rect.height.toFixed(1)));
-    const vb = svgEl.getAttribute("viewBox");
-    if (vb) {
-      clone.setAttribute("viewBox", vb);
-    } else {
-      clone.setAttribute("viewBox", "0 0 " + rect.width.toFixed(1) + " " + rect.height.toFixed(1));
-    }
+  function resolveSvgCloneColors(svgEl, clone, cs) {
     // Resolve CSS custom properties (`var(--...)`) on descendant SVG shapes using live computed styles
-    // so standalone SVG viewers (Inkscape, rsvg-convert, usvg) never fall back to black!
+    // so BOTH standalone SVG AND standalone HTML render extension/theme icons in their true colors!
     const origEls = svgEl.querySelectorAll("*");
     const cloneEls = clone.querySelectorAll("*");
     const count = Math.min(origEls.length, cloneEls.length);
@@ -410,17 +428,32 @@
         }
       }
     }
+    const col = cs.color || "#000000";
+    const computedFill = cs.fill && cs.fill !== "none" ? cs.fill : col;
+    if (!clone.getAttribute("fill") || clone.getAttribute("fill") === "currentColor" || clone.getAttribute("fill").includes("var(")) {
+      clone.setAttribute("fill", computedFill);
+    }
+    return col;
+  }
+
+  function cleanSvgMarkup(svgEl, rect, cs) {
+    const clone = svgEl.cloneNode(true);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    clone.setAttribute("width", String(rect.width.toFixed(1)));
+    clone.setAttribute("height", String(rect.height.toFixed(1)));
+    const vb = svgEl.getAttribute("viewBox");
+    if (vb) {
+      clone.setAttribute("viewBox", vb);
+    } else {
+      clone.setAttribute("viewBox", "0 0 " + rect.width.toFixed(1) + " " + rect.height.toFixed(1));
+    }
+    const col = resolveSvgCloneColors(svgEl, clone, cs);
     // Queue external <image href="https://..."> inside inline SVGs for CORS-free inlining
     for (const imgEl of clone.querySelectorAll("image")) {
       const href = imgEl.getAttribute("href") || imgEl.getAttribute("xlink:href");
       if (href && /^https?:\/\//i.test(href) && pendingImageUrls.size < MAX_PENDING_URLS) {
         pendingImageUrls.add(href);
       }
-    }
-    const col = cs.color || "#000000";
-    const computedFill = cs.fill && cs.fill !== "none" ? cs.fill : col;
-    if (!clone.getAttribute("fill") || clone.getAttribute("fill") === "currentColor" || clone.getAttribute("fill").includes("var(")) {
-      clone.setAttribute("fill", computedFill);
     }
     let xml = clone.outerHTML;
     xml = xml.replace(/currentColor/gi, col);
@@ -475,7 +508,7 @@
           role: "text",
           tag,
           text: applyTextTransform(raw.replace(/\s+/g, " ").trim(), tt),
-          bounds: { x: r.left - crop.x, y: r.top - crop.y, width: r.width, height: r.height },
+          bounds: { x: r.left - crop.x + chromePadLeft, y: r.top - crop.y + chromePadTop, width: r.width, height: r.height },
           style,
           _sk: stackKey,
         });
@@ -519,8 +552,8 @@
         tag,
         text: applyTextTransform(ln.words.join(" "), tt),
         bounds: {
-          x: ln.left - crop.x,
-          y: ln.top - crop.y,
+          x: ln.left - crop.x + chromePadLeft,
+          y: ln.top - crop.y + chromePadTop,
           width: Math.max(1, ln.right - ln.left),
           height: Math.max(1, ln.bottom - ln.top),
         },
@@ -584,7 +617,9 @@
     const nextClipBox = clipsChildren ? intersectBox(clipBox, rect) : clipBox;
 
     const inCrop = isVisibleInClip(rect, clipBox);
-    if (!inCrop && clipsChildren) {
+    if (!inCrop && (clipsChildren || cs.position === "fixed")) {
+      // Skip clipped-out subtrees AND off-crop `position:fixed` bars (e.g. YouTube masthead above crop.y!)
+      // so they never leak into standalone HTML and pin themselves to (0, 0)!
       return "";
     }
 
@@ -647,7 +682,7 @@
           dom_id: archId,
           role: "svg",
           tag: "svg",
-          bounds: { x: rect.left - crop.x, y: rect.top - crop.y, width: rect.width, height: rect.height },
+          bounds: { x: rect.left - crop.x + chromePadLeft, y: rect.top - crop.y + chromePadTop, width: rect.width, height: rect.height },
           style: boxStyle,
           inline_svg: cleanSvgMarkup(el, rect, cs),
           _sk: myKey,
@@ -681,7 +716,7 @@
             role: tag === "IMG" ? "image" : "canvas",
             tag: tag.toLowerCase(),
             name: el.getAttribute("alt") || null,
-            bounds: { x: rect.left - crop.x, y: rect.top - crop.y, width: rect.width, height: rect.height },
+            bounds: { x: rect.left - crop.x + chromePadLeft, y: rect.top - crop.y + chromePadTop, width: rect.width, height: rect.height },
             style: boxStyle,
             asset_id: aid,
             pending_src: fallbackSrc,
@@ -691,6 +726,7 @@
         }
       } else if (tag === "INPUT" || tag === "TEXTAREA") {
         const val = el.type === "password" ? "•".repeat((el.value || "").length) : (el.value || el.placeholder || "");
+        const cb = intersectBox(rect, clipBox);
         vectorCount += 1;
         vectorNodes.push({
           id: archId,
@@ -698,22 +734,27 @@
           role: "input",
           tag: tag.toLowerCase(),
           text: val || null,
-          bounds: { x: rect.left - crop.x, y: rect.top - crop.y, width: rect.width, height: rect.height },
+          bounds: { x: cb.left - crop.x + chromePadLeft, y: cb.top - crop.y + chromePadTop, width: cb.width, height: cb.height },
           style: boxStyle,
           _sk: myKey,
         });
       } else if (boxStyle.bg_color || boxStyle.border_color) {
-        vectorCount += 1;
-        vectorNodes.push({
-          id: archId,
-          dom_id: archId,
-          role: mapRole(el, cs),
-          tag: tag.toLowerCase(),
-          href: tag === "A" ? (el.href || null) : null,
-          bounds: { x: rect.left - crop.x, y: rect.top - crop.y, width: rect.width, height: rect.height },
-          style: boxStyle,
-          _sk: myKey,
-        });
+        // Clamp box rect to active overflow:hidden ancestor clipBox (prevents off-state animated pills
+        // like YouTube's bell halo from poking outside their parent container!)
+        const cb = intersectBox(rect, clipBox);
+        if (cb.width > 0.5 && cb.height > 0.5) {
+          vectorCount += 1;
+          vectorNodes.push({
+            id: archId,
+            dom_id: archId,
+            role: mapRole(el, cs),
+            tag: tag.toLowerCase(),
+            href: tag === "A" ? (el.href || null) : null,
+            bounds: { x: cb.left - crop.x + chromePadLeft, y: cb.top - crop.y + chromePadTop, width: cb.width, height: cb.height },
+            style: boxStyle,
+            _sk: myKey,
+          });
+        }
       }
     }
 
@@ -722,7 +763,7 @@
       const clone = el.cloneNode(true);
       clone.setAttribute("data-archura-id", archId);
       clone.setAttribute("style", style);
-      const col = cs.color || "#000000";
+      const col = resolveSvgCloneColors(el, clone, cs);
       return clone.outerHTML.replace(/currentColor/gi, col);
     }
 
@@ -896,6 +937,9 @@
     ? '<div class="archura-fixed">' + fixedLayerChunks.join("") + "</div>"
     : "";
 
+  const viewportHtml =
+    '<div class="archura-viewport"><div class="archura-page">' + bodyHtml + '</div>' + fixedHtmlBlock + '</div>';
+
   const domHtml =
     '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8"/>\n' +
     '<meta name="viewport" content="width=device-width, initial-scale=1"/>\n' +
@@ -904,19 +948,24 @@
     '/*__ARCHURA_EXTRA_FONTS__*/\n' +
     fontFaceCss +
     'html, body { margin: 0; padding: 0; background: ' + pageBg + '; overflow: hidden; }\n' +
-    '.archura-clip { position: relative; width: ' + crop.width.toFixed(1) + 'px; height: ' + crop.height.toFixed(1) + 'px; overflow: hidden; background: ' + pageBg + '; }\n' +
+    'a { color: inherit; text-decoration: none; }\n' +
+    'button, input, textarea, select { background: transparent; border: none; color: inherit; font: inherit; padding: 0; }\n' +
+    '.archura-clip { position: relative; width: ' + totalWidth.toFixed(1) + 'px; height: ' + totalHeight.toFixed(1) + 'px; overflow: hidden; background: ' + pageBg + '; }\n' +
+    '.archura-viewport { position: absolute; left: ' + chromePadLeft.toFixed(1) + 'px; top: ' + chromePadTop.toFixed(1) + 'px; width: ' + crop.width.toFixed(1) + 'px; height: ' + crop.height.toFixed(1) + 'px; overflow: hidden; background: ' + pageBg + '; }\n' +
     '.archura-page { position: absolute; left: ' + (-sx - crop.x).toFixed(1) + 'px; top: ' + (-sy - crop.y).toFixed(1) + 'px; width: ' + vw + 'px; }\n' +
     '.archura-fixed { position: absolute; inset: 0; pointer-events: none; }\n' +
     '</style>\n</head>\n<body>\n' +
-    '<div class="archura-clip"><div class="archura-page">' + bodyHtml + '</div>' + fixedHtmlBlock + '</div>\n' +
+    '<div class="archura-clip"><!--__ARCHURA_CHROME_STRIPS__-->' + viewportHtml + '</div>\n' +
     '</body>\n</html>\n';
 
   return {
     url: location.href,
     title: document.title || "",
     viewport: {
-      width: crop.width,
-      height: crop.height,
+      width: totalWidth,
+      height: totalHeight,
+      chrome_pad_left: chromePadLeft,
+      chrome_pad_top: chromePadTop,
       inner_width: vw,
       inner_height: vh,
       outer_width: window.outerWidth || vw,

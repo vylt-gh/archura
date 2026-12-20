@@ -195,6 +195,9 @@ impl DomProvider for BrowserBridgeProvider {
         let Some(snap) = reply.snapshot else {
             return Ok(None);
         };
+        if snap.outside_viewport {
+            return Ok(None);
+        }
         let url = if snap.url.is_empty() {
             None
         } else {

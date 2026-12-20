@@ -226,7 +226,7 @@ fn capture_target_window(
         .unwrap_or_else(|| app_name.clone());
 
     if let Some((provider_name, mut res)) = dom_hit {
-        notes.extend(res.notes);
+        notes.extend(std::mem::take(&mut res.notes));
 
         // If Tier 2B (AT-SPI2/AX/UIA), enrich tree with pixel colors, icons, and __chrome__
         if res.needs_pixel_enrichment {
@@ -294,11 +294,14 @@ fn capture_target_window(
         }
 
         // Tier 1 (Browser Bridge / CDP / BiDi) or Tier 2A (Terminal): exact computed DOM + HTML!
-        if let Some(ref img) = window_pixels
-            && let Ok(png) = pixels::encode_png_fast(img)
-        {
-            res.assets
-                .insert(archura_core::PREVIEW_ASSET_ID.to_string(), png);
+        // If a browser region drag overlapped browser chrome (e.g. vertical tab sidebar or top
+        // address bar), composite those exact real chrome strips alongside the live webpage DOM!
+        if let Some(ref img) = window_pixels {
+            composite_browser_chrome_strips(&mut res, img);
+            if let Ok(png) = pixels::encode_png_fast(img) {
+                res.assets
+                    .insert(archura_core::PREVIEW_ASSET_ID.to_string(), png);
+            }
         }
 
         let mut doc = ArchuraDoc::new(
@@ -360,10 +363,140 @@ fn capture_target_window(
     Ok(doc)
 }
 
+/// When a dragged browser region overlaps native browser chrome (e.g. Helium's vertical tab
+/// sidebar on the left or address bar on top), composites those exact real chrome pixel strips
+/// alongside the live webpage DOM in BOTH the SVG tree and standalone HTML.
+fn composite_browser_chrome_strips(res: &mut providers::DomCaptureResult, img: &RgbaImage) {
+    use base64::Engine as _;
+
+    let pad_l: f32 = res
+        .root
+        .raw_attrs
+        .get("chrome_pad_left")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let pad_t: f32 = res
+        .root
+        .raw_attrs
+        .get("chrome_pad_top")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    if pad_l <= 0.5 && pad_t <= 0.5 {
+        return;
+    }
+
+    let img_w = img.width() as f32;
+    let img_h = img.height() as f32;
+    if img_w < 2.0 || img_h < 2.0 || res.width < 2.0 || res.height < 2.0 {
+        return;
+    }
+    let sx = img_w / res.width;
+    let sy = img_h / res.height;
+    let mut chrome_html = String::new();
+
+    if pad_l > 0.5 {
+        let strip_w_px = (pad_l * sx).round().clamp(1.0, img_w);
+        let strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, strip_w_px, img_h), 1.0);
+        if let Ok(png) = pixels::encode_png_fast(&strip_img) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+            let aid = "browser-chrome-left".to_string();
+            res.assets.insert(aid.clone(), png);
+            let mut node = archura_core::UiNode::new(
+                aid.clone(),
+                archura_core::Role::Image,
+                Rect::new(0.0, 0.0, pad_l, res.height),
+            );
+            node.source = archura_core::ContentSource::HybridImage { asset_id: aid };
+            node.raw_attrs.insert("object_fit".into(), "fill".into());
+            // Push at end so browser chrome edge cleanly masks any negative-x webpage overflow
+            res.root.children.push(node);
+            chrome_html.push_str(&format!(
+                "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:0;top:0;width:{pad_l:.1}px;height:{:.1}px;display:block;z-index:2147483647;pointer-events:none;\"/>",
+                res.height
+            ));
+        }
+    }
+
+    if pad_t > 0.5 {
+        let strip_h_px = (pad_t * sy).round().clamp(1.0, img_h);
+        let strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, img_w, strip_h_px), 1.0);
+        if let Ok(png) = pixels::encode_png_fast(&strip_img) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+            let aid = "browser-chrome-top".to_string();
+            res.assets.insert(aid.clone(), png);
+            let mut node = archura_core::UiNode::new(
+                aid.clone(),
+                archura_core::Role::Image,
+                Rect::new(0.0, 0.0, res.width, pad_t),
+            );
+            node.source = archura_core::ContentSource::HybridImage { asset_id: aid };
+            node.raw_attrs.insert("object_fit".into(), "fill".into());
+            res.root.children.push(node);
+            chrome_html.push_str(&format!(
+                "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:0;top:0;width:{:.1}px;height:{pad_t:.1}px;display:block;z-index:2147483647;pointer-events:none;\"/>",
+                res.width
+            ));
+        }
+    }
+
+    if !chrome_html.is_empty()
+        && let Some(ref mut html) = res.dom_html
+    {
+        *html = html.replace("<!--__ARCHURA_CHROME_STRIPS__-->", &chrome_html);
+    }
+}
+
 pub fn list_windows() -> Vec<WindowTarget> {
     compositor::query_window_stack()
 }
 
 pub fn doctor() -> DoctorReport {
     setup::run_doctor()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composites_browser_chrome_strips_into_svg_tree_and_html() {
+        let mut root = archura_core::UiNode::new(
+            "root",
+            archura_core::Role::Window,
+            Rect::new(0.0, 0.0, 867.0, 650.0),
+        );
+        root.raw_attrs.insert("chrome_pad_left".into(), "185.00".into());
+
+        let mut res = providers::DomCaptureResult {
+            dom_source: DomSource::BrowserBridge {
+                browser: "helium".into(),
+                url: None,
+            },
+            root,
+            dom_html: Some(
+                "<div class=\"archura-clip\"><!--__ARCHURA_CHROME_STRIPS__--><div class=\"archura-viewport\"></div></div>".into(),
+            ),
+            font_face_css: None,
+            assets: std::collections::BTreeMap::new(),
+            width: 867.0,
+            height: 650.0,
+            scale_factor: 1.0,
+            notes: vec![],
+            needs_pixel_enrichment: false,
+        };
+
+        let img = image::RgbaImage::from_pixel(867, 650, image::Rgba([30, 31, 36, 255]));
+        composite_browser_chrome_strips(&mut res, &img);
+
+        assert!(res.assets.contains_key("browser-chrome-left"));
+        assert!(res.root.children.iter().any(|n| {
+            n.id == "browser-chrome-left"
+                && (n.bounds.width - 185.0).abs() < 0.1
+                && (n.bounds.height - 650.0).abs() < 0.1
+        }));
+        let html = res.dom_html.as_deref().unwrap();
+        assert!(!html.contains("<!--__ARCHURA_CHROME_STRIPS__-->"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains("width:185.0px"));
+    }
 }

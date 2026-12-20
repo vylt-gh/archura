@@ -9,12 +9,15 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Debug, Deserialize)]
 pub struct WebSnapshotPayload {
     #[serde(default)]
+    pub outside_viewport: bool,
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub title: String,
     pub viewport: WebViewport,
     #[serde(default)]
     pub page_bg: Option<String>,
+    #[serde(default)]
     pub dom_html: String,
     #[serde(default)]
     pub font_face_css: Option<String>,
@@ -28,6 +31,10 @@ pub struct WebSnapshotPayload {
 pub struct WebViewport {
     pub width: f32,
     pub height: f32,
+    #[serde(default)]
+    pub chrome_pad_left: f32,
+    #[serde(default)]
+    pub chrome_pad_top: f32,
     #[serde(default = "default_one")]
     pub dpr: f32,
 }
@@ -124,6 +131,18 @@ pub fn snapshot_to_result(
         .as_deref()
         .and_then(Color::parse_css)
         .or(Some(Color::rgb(255, 255, 255)));
+    if snap.viewport.chrome_pad_left > 0.5 {
+        root.raw_attrs.insert(
+            "chrome_pad_left".into(),
+            format!("{:.2}", snap.viewport.chrome_pad_left),
+        );
+    }
+    if snap.viewport.chrome_pad_top > 0.5 {
+        root.raw_attrs.insert(
+            "chrome_pad_top".into(),
+            format!("{:.2}", snap.viewport.chrome_pad_top),
+        );
+    }
 
     for vn in snap.vector_nodes {
         let bounds = Rect::new(vn.bounds.x, vn.bounds.y, vn.bounds.width, vn.bounds.height);
