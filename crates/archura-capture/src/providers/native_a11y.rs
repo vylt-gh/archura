@@ -137,6 +137,63 @@ pub mod linux_atspi {
         capture_window_atspi_inner(target, true)
     }
 
+    /// Queries the exact screen-space bounding box of the browser's `DocumentWeb` viewport
+    /// via AT-SPI2 so `dom_snapshot.js` aligns the webpage to 0.0px accuracy (even with window borders!).
+    pub fn query_document_web_rect(target: &WindowTarget) -> Option<Rect> {
+        block_on(async {
+            let conn = connect_a11y_bus().await.ok()?;
+            let desktop = desktop_proxy(&conn).await.ok()?;
+            let apps = desktop.get_children().await.ok()?;
+            let cls_lower = target.app_class.trim().to_lowercase();
+            let cls_short = cls_lower.rsplit('.').next().unwrap_or(&cls_lower);
+            for app_ref in apps {
+                let Ok(app) = app_ref.as_accessible_proxy(&conn).await else {
+                    continue;
+                };
+                let app_name = app.name().await.unwrap_or_default().to_lowercase();
+                if app_name.is_empty()
+                    || (!app_name.contains(cls_short) && !cls_lower.contains(&app_name))
+                {
+                    continue;
+                }
+                for win_ref in app.get_children().await.unwrap_or_default() {
+                    if let Ok(win) = win_ref.as_accessible_proxy(&conn).await
+                        && let Some(r) = find_document_web_extents(&conn, &win, 0).await
+                    {
+                        return Some(r);
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    fn find_document_web_extents<'a>(
+        conn: &'a Connection,
+        proxy: &'a AccessibleProxy<'a>,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Rect>> + 'a>> {
+        Box::pin(async move {
+            if depth > 14 {
+                return None;
+            }
+            if proxy.get_role().await.ok() == Some(AtspiRole::DocumentWeb) {
+                let r = read_extents(conn, proxy).await?;
+                if r.width > 100.0 && r.height > 100.0 {
+                    return Some(r);
+                }
+            }
+            for child_ref in proxy.get_children().await.unwrap_or_default().into_iter().take(40) {
+                if let Ok(ch) = child_ref.as_accessible_proxy(conn).await
+                    && let Some(r) = find_document_web_extents(conn, &ch, depth + 1).await
+                {
+                    return Some(r);
+                }
+            }
+            None
+        })
+    }
+
     fn capture_window_atspi_inner(
         target: &WindowTarget,
         skip_document_web: bool,

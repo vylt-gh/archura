@@ -201,11 +201,19 @@ fn emit_vector_node(
             } else {
                 ""
             };
-            let _ = writeln!(
-                out,
-                r#"    <rect id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rx:.1}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}/>"#,
-                b.x, b.y, b.width, b.height
-            );
+            if let Some(radii) = parse_asymmetric_radii(ui, b.width, b.height) {
+                let d = rounded_rect_path(b.x, b.y, b.width, b.height, radii);
+                let _ = writeln!(
+                    out,
+                    r#"    <path id="{id}" data-role="{role}" d="{d}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}/>"#
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    r#"    <rect id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rx:.1}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}/>"#,
+                    b.x, b.y, b.width, b.height
+                );
+            }
         }
 
         // 4. Real visible editable <text>
@@ -481,6 +489,52 @@ fn fetch_remote_image_uncached(url: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_asymmetric_radii(ui: &UiNode, w: f32, h: f32) -> Option<[f32; 4]> {
+    let raw = ui.raw_attrs.get("border_radii")?;
+    let vals: Vec<f32> = raw.split(',').filter_map(|s| s.trim().parse::<f32>().ok()).collect();
+    if vals.len() != 4 {
+        return None;
+    }
+    let max_r = (w.min(h) * 0.5).max(0.0);
+    let r = [
+        vals[0].clamp(0.0, max_r),
+        vals[1].clamp(0.0, max_r),
+        vals[2].clamp(0.0, max_r),
+        vals[3].clamp(0.0, max_r),
+    ];
+    if (r[0] - r[1]).abs() < 0.2 && (r[0] - r[2]).abs() < 0.2 && (r[0] - r[3]).abs() < 0.2 {
+        return None;
+    }
+    Some(r)
+}
+
+/// Generates an exact SVG `<path>` for a rectangle with per-corner radii `[tl, tr, br, bl]`
+/// (e.g. YouTube's split Like `20,0,0,20` and Dislike `0,20,20,0` pill buttons).
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, [tl, tr, br, bl]: [f32; 4]) -> String {
+    let x2 = x + w;
+    let y2 = y + h;
+    let mut d = String::with_capacity(96);
+    let _ = write!(d, "M {:.1} {:.1}", x + tl, y);
+    let _ = write!(d, " H {:.1}", x2 - tr);
+    if tr > 0.05 {
+        let _ = write!(d, " A {tr:.1} {tr:.1} 0 0 1 {x2:.1} {:.1}", y + tr);
+    }
+    let _ = write!(d, " V {:.1}", y2 - br);
+    if br > 0.05 {
+        let _ = write!(d, " A {br:.1} {br:.1} 0 0 1 {:.1} {y2:.1}", x2 - br);
+    }
+    let _ = write!(d, " H {:.1}", x + bl);
+    if bl > 0.05 {
+        let _ = write!(d, " A {bl:.1} {bl:.1} 0 0 1 {x:.1} {:.1}", y2 - bl);
+    }
+    let _ = write!(d, " V {:.1}", y + tl);
+    if tl > 0.05 {
+        let _ = write!(d, " A {tl:.1} {tl:.1} 0 0 1 {:.1} {y:.1}", x + tl);
+    }
+    d.push_str(" Z");
+    d
 }
 
 /// Formats a `Color` as SVG 1.1 compliant 6-digit `#rrggbb` + optional `fill-opacity`/`stroke-opacity`

@@ -676,6 +676,14 @@ fn collect_a11y_chrome_leaves(
         if cx2 - cx1 > 6.0 && cy2 - cy1 > 6.0 {
             let mut leaf = node.clone();
             leaf.children.clear();
+            // Strip Chromium AT-SPI2 accessibility status suffixes (" - Memory usage - 157 MB",
+            // " - Audio playing", " - Audio muted", " - Pinned") that aren't displayed on screen!
+            if node.role == archura_core::Role::Tab
+                && let Some(ref nm) = leaf.name
+            {
+                let cleaned = clean_chromium_tab_title(nm);
+                leaf.name = Some(cleaned);
+            }
             leaf.bounds = Rect::new(cx1, cy1, cx2 - cx1, cy2 - cy1);
             // Clear Chromium Views AT-SPI2's bogus hardcoded #000000/#ffffff defaults so
             // hybrid::merge_tree_with_pixels samples the REAL foreground & background screen colors!
@@ -687,10 +695,16 @@ fn collect_a11y_chrome_leaves(
             leaf.style.text_align = archura_core::TextAlign::Left;
             if matches!(node.role, archura_core::Role::Tab | archura_core::Role::Button) {
                 leaf.style.font_size = 13.0;
+                leaf.raw_attrs.insert("erase_full_text_span".into(), "1".into());
             } else if node.role == archura_core::Role::Input {
                 leaf.style.font_size = 13.5;
+                // Keep URL bar inset 4px from left/right pill edges so measure_text_ink detects
+                // centered URL text cleanly (e.g. Helium's centered omnibox)!
+                if leaf.bounds.width > 40.0 {
+                    leaf.bounds.x += 4.0;
+                    leaf.bounds.width -= 8.0;
+                }
             }
-            leaf.raw_attrs.insert("erase_full_text_span".into(), "1".into());
             out.push(leaf);
         }
         return;
@@ -699,6 +713,30 @@ fn collect_a11y_chrome_leaves(
     for c in &node.children {
         collect_a11y_chrome_leaves(c, origin_x, origin_y, strip_w, strip_h, out);
     }
+}
+
+fn clean_chromium_tab_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        let prev = s;
+        if let Some(idx) = s.rfind(" - Memory usage") {
+            s = s[..idx].trim_end();
+        }
+        for suffix in [
+            " - Audio playing",
+            " - Audio muted",
+            " - Pinned",
+            " - High memory usage",
+        ] {
+            if let Some(stripped) = s.strip_suffix(suffix) {
+                s = stripped.trim_end();
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    s.to_string()
 }
 
 pub fn list_windows() -> Vec<WindowTarget> {
@@ -753,5 +791,8 @@ mod tests {
         assert!(!html.contains("<!--__ARCHURA_CHROME_STRIPS__-->"));
         assert!(html.contains("data:image/png;base64,"));
         assert!(html.contains("width:185.0px"));
+
+        assert_eq!(clean_chromium_tab_title("New Tab - Memory usage - 157 MB"), "New Tab");
+        assert_eq!(clean_chromium_tab_title("CAUGHT YOU. - YouTube - Pinned - Audio playing"), "CAUGHT YOU. - YouTube");
     }
 }

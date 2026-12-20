@@ -64,6 +64,8 @@ pub struct WebStyle {
     #[serde(default)]
     pub border_radius: f32,
     #[serde(default)]
+    pub border_radii: Option<[f32; 4]>,
+    #[serde(default)]
     pub font_family: Option<String>,
     #[serde(default)]
     pub font_size: f32,
@@ -189,6 +191,12 @@ pub fn snapshot_to_result(
             },
             padding: 0.0,
         };
+        if let Some(radii) = vn.style.border_radii {
+            node.raw_attrs.insert(
+                "border_radii".into(),
+                format!("{:.1},{:.1},{:.1},{:.1}", radii[0], radii[1], radii[2], radii[3]),
+            );
+        }
         if let Some(fit) = vn.object_fit {
             node.raw_attrs.insert("object_fit".into(), fit);
         }

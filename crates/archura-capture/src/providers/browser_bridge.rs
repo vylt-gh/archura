@@ -94,20 +94,28 @@ fn request_dom_from_bridge(
     window_title: &str,
     crop: Option<Rect>,
     win_rect: Rect,
+    viewport_offset: Option<(f32, f32)>,
 ) -> Result<BridgeReply> {
     let mut stream = UnixStream::connect(sock_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(25)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let crop_val = crop.map(|r| {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "x": r.x,
             "y": r.y,
             "width": r.width,
             "height": r.height,
             "window_width": win_rect.width,
             "window_height": win_rect.height,
-        })
+        });
+        if let Some((vl, vt)) = viewport_offset
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("viewport_left".into(), serde_json::json!(vl));
+            map.insert("viewport_top".into(), serde_json::json!(vt));
+        }
+        obj
     });
     let req = serde_json::json!({
         "cmd": "capture_dom",
@@ -175,13 +183,21 @@ impl DomProvider for BrowserBridgeProvider {
             return Ok(None);
         };
 
-        // Adjust crop Y slightly if user dragged inside the browser client rect to account for
-        // browser top chrome (~76px tab+address bar when not fullscreen) only when crop is set.
+        let win_rect = target.effective_rect();
+        #[cfg(target_os = "linux")]
+        let viewport_offset = crop_in_window.and_then(|_| {
+            super::native_a11y::linux_atspi::query_document_web_rect(target)
+                .map(|dr| ((dr.x - win_rect.x).max(0.0), (dr.y - win_rect.y).max(0.0)))
+        });
+        #[cfg(not(target_os = "linux"))]
+        let viewport_offset: Option<(f32, f32)> = None;
+
         let reply = request_dom_from_bridge(
             &bridge.socket_path,
             &target.title,
             crop_in_window,
-            target.effective_rect(),
+            win_rect,
+            viewport_offset,
         )?;
         if !reply.ok {
             tracing::debug!(

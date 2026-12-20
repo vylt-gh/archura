@@ -319,10 +319,12 @@ mod tests {
         run1.raw_attrs
             .insert("font_variation_settings".into(), r#""wdth" 25"#.into());
 
-        // Translucent button pill (must emit SVG 1.1 6-digit hex + fill-opacity, NEVER 8-digit hex!)
+        // Translucent button pill with asymmetric split-button radii (must emit <path> + fill-opacity, NEVER 8-digit hex!)
         let mut pill = UiNode::new("pill", Role::Button, Rect::new(10.0, 60.0, 92.0, 40.0));
         pill.style.bg_color = Some(Color::rgba(255, 255, 255, 26));
         pill.style.border_radius = 20.0;
+        pill.raw_attrs
+            .insert("border_radii".into(), "20.0,0.0,0.0,20.0".into());
 
         let mut run2 = UiNode::new("r2", Role::Text, Rect::new(70.0, 20.0, 60.0, 16.0));
         run2.text = Some("world".into());
@@ -355,6 +357,7 @@ mod tests {
 
         let svg = svg::render_svg(&doc);
         assert!(svg.contains(r##"fill="#ffffff" fill-opacity="0.102""##));
+        assert!(svg.contains(r#"<path id="pill""#), "expected asymmetric border_radii to emit SVG <path>");
         assert!(!svg.contains("#ffffff1a"), "SVG 1.1 must never emit 8-digit hex colors");
         assert!(svg.contains("font-variation-settings:&#39;wdth&#39; 25, &#39;wght&#39; 600, &#39;opsz&#39; 14.0;"));
         assert!(svg.contains(r#"clipPath id="archura-viewport""#));

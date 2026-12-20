@@ -29,8 +29,12 @@
       // vertical tab sidebars (Helium/Zen/Arc) + top address bar!
       const winW = cropArg.window_width || (vw * dpr);
       const winH = cropArg.window_height || (vh * dpr);
-      const leftChromePx = Math.max(0, winW - vw * dpr);
-      const topChromePx = Math.max(0, winH - vh * dpr);
+      const leftChromePx = typeof cropArg.viewport_left === "number"
+        ? Math.max(0, cropArg.viewport_left)
+        : Math.max(0, winW - vw * dpr);
+      const topChromePx = typeof cropArg.viewport_top === "number"
+        ? Math.max(0, cropArg.viewport_top)
+        : Math.max(0, winH - vh * dpr);
       const rawLeft = (cropArg.x - leftChromePx) / dpr;
       const rawTop = (cropArg.y - topChromePx) / dpr;
       const rawRight = (cropArg.x + cropArg.width - leftChromePx) / dpr;
@@ -325,17 +329,73 @@
     return out;
   }
 
-  function serializePseudo(el, parentCs, which) {
+  function serializePseudo(el, parentCs, which, elRect, clipBox, stackKey) {
     const cs = getComputedStyle(el, which);
     const content = cs.content;
-    if (!content || content === "none" || content === "normal" || content === '""' || content === "''") return "";
+    if (!content || content === "none" || content === "normal") return "";
+    if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) <= 0.01) return "";
     let text = content;
     if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
       text = text.slice(1, -1);
     } else if (text.startsWith("url(")) {
       return "";
     }
-    if (!text) return "";
+    const hasBg = !isTransparent(cs.backgroundColor);
+    const bw = Math.max(
+      parseFloat(cs.borderTopWidth) || 0,
+      parseFloat(cs.borderRightWidth) || 0,
+      parseFloat(cs.borderBottomWidth) || 0,
+      parseFloat(cs.borderLeftWidth) || 0
+    );
+    const hasBorder = bw > 0 && (
+      cs.borderTopStyle !== "none" || cs.borderRightStyle !== "none" ||
+      cs.borderBottomStyle !== "none" || cs.borderLeftStyle !== "none"
+    );
+
+    if (!text) {
+      // Empty-content decorative/divider pseudo-element (e.g. YouTube's 1x24px vertical divider `|`
+      // between Like and Dislike!): emit into BOTH vectorNodes AND dom_html!
+      if (!hasBg && !hasBorder) return "";
+      const pw = parseFloat(cs.width) || 0;
+      const ph = parseFloat(cs.height) || 0;
+      if (pw < 0.4 || ph < 0.4) return "";
+      if (elRect && vectorCount < MAX_VECTOR_NODES) {
+        let px = elRect.left;
+        let py = elRect.top;
+        if (cs.position === "absolute" || cs.position === "fixed") {
+          const lVal = parseFloat(cs.left);
+          const rVal = parseFloat(cs.right);
+          const tVal = parseFloat(cs.top);
+          const bVal = parseFloat(cs.bottom);
+          if (cs.left !== "auto" && Number.isFinite(lVal)) px = elRect.left + lVal;
+          else if (cs.right !== "auto" && Number.isFinite(rVal)) px = elRect.right - rVal - pw;
+          if (cs.top !== "auto" && Number.isFinite(tVal)) py = elRect.top + tVal;
+          else if (cs.bottom !== "auto" && Number.isFinite(bVal)) py = elRect.bottom - bVal - ph;
+          // Apply simple 2D translate from computed matrix(a, b, c, d, tx, ty)
+          const tm = (cs.transform || "").match(/matrix\([^,]+,[^,]+,[^,]+,[^,]+,\s*([0-9.-]+),\s*([0-9.-]+)\)/);
+          if (tm) {
+            px += parseFloat(tm[1]) || 0;
+            py += parseFloat(tm[2]) || 0;
+          }
+        }
+        const pr = { left: px, top: py, right: px + pw, bottom: py + ph, width: pw, height: ph };
+        const cb = intersectBox(pr, clipBox);
+        if (cb.width >= 0.4 && cb.height >= 0.4) {
+          vectorCount += 1;
+          vectorNodes.push({
+            id: nextId(),
+            dom_id: el.__archuraId || null,
+            role: "separator",
+            tag: "span",
+            bounds: { x: cb.left - crop.x + chromePadLeft, y: cb.top - crop.y + chromePadTop, width: cb.width, height: cb.height },
+            style: extractBoxStyle(cs),
+            _sk: [...stackKey, [0, cs.position !== "static" ? 1 : 0, ++paintOrder]],
+          });
+        }
+      }
+      const style = serializeStyle(cs, parentCs, el);
+      return '<span style="' + escapeAttr(style) + '"></span>';
+    }
     const style = serializeStyle(cs, parentCs, el);
     return '<span style="' + escapeAttr(style) + '">' + escapeHtml(text) + "</span>";
   }
@@ -394,12 +454,17 @@
       cs.borderTopStyle !== "none" || cs.borderRightStyle !== "none" ||
       cs.borderBottomStyle !== "none" || cs.borderLeftStyle !== "none"
     );
-    const br = parseFloat(cs.borderTopLeftRadius) || 0;
+    const tl = parseFloat(cs.borderTopLeftRadius) || 0;
+    const tr = parseFloat(cs.borderTopRightRadius) || 0;
+    const br = parseFloat(cs.borderBottomRightRadius) || 0;
+    const bl = parseFloat(cs.borderBottomLeftRadius) || 0;
+    const radiiDiff = Math.abs(tl - tr) > 0.2 || Math.abs(tl - br) > 0.2 || Math.abs(tl - bl) > 0.2;
     return Object.assign(extractTextStyle(cs), {
       bg_color: !isTransparent(cs.backgroundColor) ? cs.backgroundColor : null,
       border_color: hasBorder && !isTransparent(cs.borderTopColor) ? cs.borderTopColor : null,
       border_width: hasBorder ? bw : 0,
-      border_radius: br,
+      border_radius: tl,
+      border_radii: radiiDiff ? [tl, tr, br, bl] : null,
     });
   }
 
@@ -645,17 +710,24 @@
     const pos = cs.position || "static";
     const zInt = parseInt(cs.zIndex, 10);
     const hasExplicitZ = pos !== "static" && Number.isFinite(zInt);
-    const posFlag = (pos === "fixed" || pos === "sticky") ? 2 : (pos !== "static" ? 1 : 0);
     const createsStackCtx = hasExplicitZ || pos === "fixed" || pos === "sticky" ||
       (parseFloat(cs.opacity) < 0.999) ||
       (cs.transform && cs.transform !== "none") ||
       cs.isolation === "isolate";
+    // Per CSS 2.1 Appendix E step 8, transform/opacity/isolation stacking contexts paint in the
+    // positioned layer (posFlag >= 1), NEVER underneath a position:relative; z-index:auto ancestor!
+    const posFlag = (pos === "fixed" || pos === "sticky") ? 2 : ((pos !== "static" || createsStackCtx) ? 1 : 0);
     const myOrder = ++paintOrder;
     let myKey;
     let nextCtxKey = ctxKey;
     let nextInheritedPos = inheritedPosLayer;
     if (createsStackCtx) {
-      myKey = [...ctxKey, [hasExplicitZ ? zInt : 0, posFlag, myOrder]];
+      if (!hasExplicitZ && inheritedPosLayer) {
+        // Non-explicit-z stacking context (e.g. transform/opacity) stays inside its position:relative ancestor!
+        myKey = [...inheritedPosLayer, [0, posFlag, myOrder]];
+      } else {
+        myKey = [...ctxKey, [hasExplicitZ ? zInt : 0, posFlag, myOrder]];
+      }
       nextCtxKey = myKey;
       nextInheritedPos = null;
     } else if (pos !== "static") {
@@ -818,7 +890,7 @@
       return slotInner;
     }
 
-    let inner = serializePseudo(el, cs, "::before");
+    let inner = serializePseudo(el, cs, "::before", !isHidden && inCrop ? rect : null, nextClipBox, myKey);
     if (tag === "TEXTAREA") {
       inner += escapeHtml(el.value || "");
     } else if (el.shadowRoot) {
@@ -845,7 +917,7 @@
         inner += walkHtmlAndVector(ch, cs, isHidden, false, nextClipBox, nextCtxKey, nextInheritedPos);
       }
     }
-    inner += serializePseudo(el, cs, "::after");
+    inner += serializePseudo(el, cs, "::after", !isHidden && inCrop ? rect : null, nextClipBox, myKey);
 
     return "<" + lowerTag + attrs + ">" + inner + "</" + lowerTag + ">";
   }
@@ -953,6 +1025,7 @@
     '/*__ARCHURA_EXTRA_FONTS__*/\n' +
     fontFaceCss +
     'html, body { margin: 0; padding: 0; background: ' + pageBg + '; overflow: hidden; }\n' +
+    'h1, h2, h3, h4, h5, h6, p, ul, ol, li, figure, blockquote, pre, dd, dl { margin: 0; padding: 0; }\n' +
     'a { color: inherit; text-decoration: none; }\n' +
     'button, input, textarea, select { background: transparent; border: none; color: inherit; font: inherit; padding: 0; }\n' +
     '.archura-clip { position: relative; width: ' + totalWidth.toFixed(1) + 'px; height: ' + totalHeight.toFixed(1) + 'px; overflow: hidden; background: ' + pageBg + '; }\n' +
