@@ -94,6 +94,8 @@ pub struct WebVectorNode {
     pub inline_svg: Option<String>,
     #[serde(default)]
     pub asset_id: Option<String>,
+    #[serde(default)]
+    pub object_fit: Option<String>,
 }
 
 /// Converts a live JS `WebSnapshotPayload` into Archura's unified `DomCaptureResult`.
@@ -164,6 +166,9 @@ pub fn snapshot_to_result(
             },
             padding: 0.0,
         };
+        if let Some(fit) = vn.object_fit {
+            node.raw_attrs.insert("object_fit".into(), fit);
+        }
         if let Some(aid) = vn.asset_id
             && assets.contains_key(&aid)
         {

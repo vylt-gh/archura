@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 ///   HTML+CSS DOM verbatim with any redacted elements surgically stripped.
 /// - For Tier 2B (AT-SPI2/AX/UIA) and Tier 3 (Pixels): emits a minimal zero-chrome `<div class="shot">`.
 pub fn render_html(doc: &ArchuraDoc) -> String {
-    let embedded_font_css = font_embed::build_embedded_font_css(doc);
+    let embedded_fonts = font_embed::build_embedded_fonts(doc);
+    let embedded_font_css = embedded_fonts.css;
 
     if let Some(ref raw_html) = doc.dom_html {
         let redacted_ids: Vec<String> = doc
@@ -18,25 +19,35 @@ pub fn render_html(doc: &ArchuraDoc) -> String {
             .filter_map(|(_, dom_id)| dom_id)
             .collect();
         let mut out = apply_redactions_to_html(raw_html, &redacted_ids);
-        // Inline any remaining remote http(s):// font URLs inside <style> blocks of raw HTML
+        // Inline any remaining remote http(s):// font URLs AND inject locally resolved @font-face rules
+        // ONLY inspecting the <style> block (never matching literal "data:font/" inside document body text!)
         if let (Some(st_start), Some(st_end)) = (out.find("<style>"), out.find("</style>"))
             && st_start < st_end
         {
-            let style_body = &out[st_start + "<style>".len()..st_end];
+            let body_start = st_start + "<style>".len();
+            let mut style_body = out[body_start..st_end].to_string();
             if style_body.contains("@font-face")
                 && (style_body.contains("http://") || style_body.contains("https://"))
             {
-                let inlined = font_embed::inline_remaining_remote_font_urls(style_body);
-                out.replace_range(st_start + "<style>".len()..st_end, &inlined);
+                style_body = font_embed::inline_remaining_remote_font_urls(&style_body);
             }
+            if !embedded_font_css.trim().is_empty() && !style_body.contains("data:font/") {
+                style_body = format!("\n{embedded_font_css}{style_body}");
+            }
+            out.replace_range(body_start..st_end, &style_body);
         }
-        // Inject any locally resolved @font-face rules (e.g. JetBrainsMono Nerd Font for terminal HTML!)
-        if !embedded_font_css.trim().is_empty()
-            && !out.contains("data:font/")
-            && let Some(idx) = out.find("<style>")
-        {
-            let insert_at = idx + "<style>".len();
-            out.insert_str(insert_at, &format!("\n{embedded_font_css}"));
+        // Rewrite generic-only CSS font-family stacks so standalone HTML picks the embedded OS font
+        for (orig_stack, rewritten_stack) in &embedded_fonts.stack_rewrites {
+            let escaped_orig = escape_xml(orig_stack);
+            let escaped_new = escape_xml(rewritten_stack);
+            out = out.replace(
+                &format!("font-family:{escaped_orig};"),
+                &format!("font-family:{escaped_new};"),
+            );
+            out = out.replace(
+                &format!("font-family:{orig_stack};"),
+                &format!("font-family:{rewritten_stack};"),
+            );
         }
         return out;
     }

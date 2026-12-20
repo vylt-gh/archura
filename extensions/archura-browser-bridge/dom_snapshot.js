@@ -18,22 +18,33 @@
   const vh = Math.max(1, Math.round(window.innerHeight));
   const dpr = window.devicePixelRatio || 1;
 
-  // Compute exact browser chrome inset (tab bar + address bar) so window-relative region crops align!
-  const chromeTop = Math.max(0, Math.round((window.outerHeight || vh) - vh));
-  const chromeLeft = Math.max(0, Math.round((window.outerWidth || vw) - vw));
-
   let crop = { x: 0, y: 0, width: vw, height: vh };
   if (cropArg && cropArg.width > 1 && cropArg.height > 1) {
-    const adjX = cropArg.window_relative ? Math.max(0, cropArg.x - (chromeLeft > 20 ? chromeLeft : 0)) : cropArg.x;
-    const adjY = cropArg.window_relative ? Math.max(0, cropArg.y - (chromeTop > 20 && chromeTop < 260 ? chromeTop : 0)) : cropArg.y;
-    const cx = Math.max(0, Math.min(vw - 1, adjX));
-    const cy = Math.max(0, Math.min(vh - 1, adjY));
-    crop = {
-      x: cx,
-      y: cy,
-      width: Math.max(1, Math.min(vw - cx, cropArg.width)),
-      height: Math.max(1, Math.min(vh - cy, cropArg.height)),
-    };
+    if (cropArg.window_relative) {
+      // Exact physical->CSS viewport mapping supporting fractional HiDPI (e.g. 1.5x) AND
+      // vertical tab sidebars (Helium/Zen/Arc) + top address bar!
+      const winW = cropArg.window_width || (vw * dpr);
+      const winH = cropArg.window_height || (vh * dpr);
+      const leftChromePx = Math.max(0, winW - vw * dpr);
+      const topChromePx = Math.max(0, winH - vh * dpr);
+      const cx = Math.max(0, Math.min(vw - 1, (cropArg.x - leftChromePx) / dpr));
+      const cy = Math.max(0, Math.min(vh - 1, (cropArg.y - topChromePx) / dpr));
+      crop = {
+        x: cx,
+        y: cy,
+        width: Math.max(1, Math.min(vw - cx, cropArg.width / dpr)),
+        height: Math.max(1, Math.min(vh - cy, cropArg.height / dpr)),
+      };
+    } else {
+      const cx = Math.max(0, Math.min(vw - 1, cropArg.x));
+      const cy = Math.max(0, Math.min(vh - 1, cropArg.y));
+      crop = {
+        x: cx,
+        y: cy,
+        width: Math.max(1, Math.min(vw - cx, cropArg.width)),
+        height: Math.max(1, Math.min(vh - cy, cropArg.height)),
+      };
+    }
   }
 
   const INTERSECTS_CROP = (r) =>
@@ -112,7 +123,33 @@
   const imgDataUriCache = new Map();
   const pendingImageUrls = new Set();
   const pendingStylesheetUrls = new Set();
+  const shadowFontCssSet = new Set();
   const fixedLayerChunks = [];
+
+  function collectFontFacesFromSheet(sheet, fallbackBase) {
+    try {
+      const rules = sheet.cssRules;
+      if (!rules) return;
+      const baseHref = sheet.href || fallbackBase || location.href;
+      for (const rule of rules) {
+        if (rule.type === CSSRule.FONT_FACE_RULE) {
+          const resolved = rule.cssText.replace(/url\((["']?)([^)"']+)\1\)/gi, (_m, q, rel) => {
+            if (rel.startsWith("data:") || /^https?:\/\//i.test(rel)) return `url(${q}${rel}${q})`;
+            try {
+              return `url("${new URL(rel, baseHref).href}")`;
+            } catch (_) {
+              return `url(${q}${rel}${q})`;
+            }
+          });
+          shadowFontCssSet.add(resolved);
+        }
+      }
+    } catch (_) {
+      if (sheet.href && /^https?:\/\//i.test(sheet.href)) {
+        pendingStylesheetUrls.add(sheet.href);
+      }
+    }
+  }
 
   function nextId() {
     idSeq += 1;
@@ -347,10 +384,42 @@
     } else {
       clone.setAttribute("viewBox", "0 0 " + rect.width.toFixed(1) + " " + rect.height.toFixed(1));
     }
-    // Resolve inherited fill / currentColor explicitly so Inkscape renders icons in exact color!
+    // Resolve CSS custom properties (`var(--...)`) on descendant SVG shapes using live computed styles
+    // so standalone SVG viewers (Inkscape, rsvg-convert, usvg) never fall back to black!
+    const origEls = svgEl.querySelectorAll("*");
+    const cloneEls = clone.querySelectorAll("*");
+    const count = Math.min(origEls.length, cloneEls.length);
+    for (let i = 0; i < count; i++) {
+      const ce = cloneEls[i];
+      const fAttr = ce.getAttribute("fill");
+      const sAttr = ce.getAttribute("stroke");
+      const stAttr = ce.getAttribute("style");
+      if (
+        (fAttr && fAttr.includes("var(")) ||
+        (sAttr && sAttr.includes("var(")) ||
+        (stAttr && stAttr.includes("var("))
+      ) {
+        const ocs = getComputedStyle(origEls[i]);
+        if (fAttr && fAttr.includes("var(") && ocs.fill) ce.setAttribute("fill", ocs.fill);
+        if (sAttr && sAttr.includes("var(") && ocs.stroke) ce.setAttribute("stroke", ocs.stroke);
+        if (stAttr && stAttr.includes("var(")) {
+          let fixed = stAttr;
+          if (ocs.fill) fixed = fixed.replace(/fill\s*:\s*var\([^)]+\)/gi, "fill:" + ocs.fill);
+          if (ocs.stroke) fixed = fixed.replace(/stroke\s*:\s*var\([^)]+\)/gi, "stroke:" + ocs.stroke);
+          ce.setAttribute("style", fixed);
+        }
+      }
+    }
+    // Queue external <image href="https://..."> inside inline SVGs for CORS-free inlining
+    for (const imgEl of clone.querySelectorAll("image")) {
+      const href = imgEl.getAttribute("href") || imgEl.getAttribute("xlink:href");
+      if (href && /^https?:\/\//i.test(href) && pendingImageUrls.size < MAX_PENDING_URLS) {
+        pendingImageUrls.add(href);
+      }
+    }
     const col = cs.color || "#000000";
     const computedFill = cs.fill && cs.fill !== "none" ? cs.fill : col;
-    if (!clone.getAttribute("fill") || clone.getAttribute("fill") === "currentColor") {
+    if (!clone.getAttribute("fill") || clone.getAttribute("fill") === "currentColor" || clone.getAttribute("fill").includes("var(")) {
       clone.setAttribute("fill", computedFill);
     }
     let xml = clone.outerHTML;
@@ -358,13 +427,38 @@
     return xml;
   }
 
-  // Splits a wrapped Text node into exact per-line visual runs so multi-line paragraphs stay faithful in SVG!
-  function emitPerLineTextNodes(textNode, parentEl, cs) {
+  function intersectBox(a, b) {
+    const x1 = Math.max(a.left, b.left);
+    const y1 = Math.max(a.top, b.top);
+    const x2 = Math.min(a.right, b.right);
+    const y2 = Math.min(a.bottom, b.bottom);
+    return { left: x1, top: y1, right: x2, bottom: y2, width: Math.max(0, x2 - x1), height: Math.max(0, y2 - y1) };
+  }
+
+  function isVisibleInClip(r, clipBox) {
+    if (r.width <= 0.5 || r.height <= 0.5) return false;
+    const inter = intersectBox(r, clipBox);
+    return inter.width > 0.5 && inter.height > 0.5;
+  }
+
+  function applyTextTransform(str, transform) {
+    if (!transform || transform === "none") return str;
+    if (transform === "uppercase") return str.toUpperCase();
+    if (transform === "lowercase") return str.toLowerCase();
+    if (transform === "capitalize") {
+      return str.replace(/(^|\s)(\S)/g, (_m, sp, ch) => sp + ch.toUpperCase());
+    }
+    return str;
+  }
+
+  // Splits a wrapped Text node into exact per-line visual runs clipped to active overflow ancestors!
+  function emitPerLineTextNodes(textNode, parentEl, cs, clipBox, stackKey) {
     const raw = textNode.nodeValue || "";
     if (!raw.trim()) return;
     const style = extractTextStyle(cs);
     const domId = parentEl.__archuraId || null;
     const tag = parentEl.tagName.toLowerCase();
+    const tt = cs.textTransform || "none";
 
     const fullRange = document.createRange();
     fullRange.selectNodeContents(textNode);
@@ -373,22 +467,22 @@
 
     if (rects.length === 1) {
       const r = rects[0];
-      if (INTERSECTS_CROP(r)) {
+      if (isVisibleInClip(r, clipBox)) {
         vectorCount += 1;
         vectorNodes.push({
           id: nextId(),
           dom_id: domId,
           role: "text",
           tag,
-          text: raw.replace(/\s+/g, " ").trim(),
+          text: applyTextTransform(raw.replace(/\s+/g, " ").trim(), tt),
           bounds: { x: r.left - crop.x, y: r.top - crop.y, width: r.width, height: r.height },
           style,
+          _sk: stackKey,
         });
       }
       return;
     }
 
-    // Group word tokens by their visual baseline (clientRect.top within 3px)
     const tokenRe = /\S+/g;
     let m;
     const lines = [];
@@ -397,7 +491,7 @@
       wordRange.setStart(textNode, m.index);
       wordRange.setEnd(textNode, m.index + m[0].length);
       const wr = wordRange.getBoundingClientRect();
-      if (!INTERSECTS_CROP(wr)) continue;
+      if (!isVisibleInClip(wr, clipBox)) continue;
       const last = lines[lines.length - 1];
       if (last && Math.abs(last.top - wr.top) <= Math.max(3, style.font_size * 0.35)) {
         last.words.push(m[0]);
@@ -423,7 +517,7 @@
         dom_id: domId,
         role: "text",
         tag,
-        text: ln.words.join(" "),
+        text: applyTextTransform(ln.words.join(" "), tt),
         bounds: {
           x: ln.left - crop.x,
           y: ln.top - crop.y,
@@ -431,13 +525,26 @@
           height: Math.max(1, ln.bottom - ln.top),
         },
         style,
+        _sk: stackKey,
       });
     }
   }
 
   const vectorNodes = [];
+  const rootClipBox = { left: crop.x, top: crop.y, right: crop.x + crop.width, bottom: crop.y + crop.height };
+  let paintOrder = 0;
 
-  function walkHtmlAndVector(node, parentCs, inheritedHidden, inFixedHoist) {
+  function compareStackKeys(a, b) {
+    const len = Math.min(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+      if (a[i][0] !== b[i][0]) return a[i][0] - b[i][0]; // z-index
+      if (a[i][1] !== b[i][1]) return a[i][1] - b[i][1]; // positioned layer (0=static, 1=rel/abs, 2=fixed/sticky)
+      if (a[i][2] !== b[i][2]) return a[i][2] - b[i][2]; // DOM order
+    }
+    return a.length - b.length; // parent paints before its descendants
+  }
+
+  function walkHtmlAndVector(node, parentCs, inheritedHidden, inFixedHoist, clipBox, ctxKey, inheritedPosLayer) {
     if (htmlNodeCount >= MAX_HTML_NODES) return "";
 
     if (node.nodeType === Node.TEXT_NODE) {
@@ -449,7 +556,11 @@
           const cs = getComputedStyle(parentEl);
           const pr = parentEl.getBoundingClientRect();
           if (!isVisuallyHiddenSrOnly(cs, pr)) {
-            emitPerLineTextNodes(node, parentEl, cs);
+            const textOrder = ++paintOrder;
+            const textKey = inheritedPosLayer
+              ? [...inheritedPosLayer, [0, 0, textOrder]]
+              : [...ctxKey, [0, 0, textOrder]];
+            emitPerLineTextNodes(node, parentEl, cs, clipBox, textKey);
           }
         } catch (_) {}
       }
@@ -466,14 +577,20 @@
     const rect = el.getBoundingClientRect();
     const isHidden = inheritedHidden || isVisuallyHiddenSrOnly(cs, rect);
 
-    const inCrop = INTERSECTS_CROP(rect);
-    if (!inCrop && cs.overflow === "hidden" && tag !== "BODY" && tag !== "HTML") {
+    const clipsChildren = tag !== "BODY" && tag !== "HTML" && (
+      cs.overflowX === "hidden" || cs.overflowX === "clip" || cs.overflowX === "scroll" || cs.overflowX === "auto" ||
+      cs.overflowY === "hidden" || cs.overflowY === "clip" || cs.overflowY === "scroll" || cs.overflowY === "auto"
+    );
+    const nextClipBox = clipsChildren ? intersectBox(clipBox, rect) : clipBox;
+
+    const inCrop = isVisibleInClip(rect, clipBox);
+    if (!inCrop && clipsChildren) {
       return "";
     }
 
     // Hoist visible position:fixed / sticky elements into top-level fixed layer so scroll offset NEVER breaks them!
     if (!inFixedHoist && tag !== "BODY" && (cs.position === "fixed" || cs.position === "sticky") && inCrop && !isHidden) {
-      const fixedHtml = walkHtmlAndVector(el, parentCs, false, true);
+      const fixedHtml = walkHtmlAndVector(el, parentCs, false, true, rootClipBox, ctxKey, inheritedPosLayer);
       if (fixedHtml) {
         fixedLayerChunks.push(
           '<div style="position:absolute;left:' + (rect.left - crop.x).toFixed(1) +
@@ -485,6 +602,32 @@
         );
       }
       return "";
+    }
+
+    // CSS 2.1 Appendix E stacking-context key for exact browser z-order in exported SVG
+    const pos = cs.position || "static";
+    const zInt = parseInt(cs.zIndex, 10);
+    const hasExplicitZ = pos !== "static" && Number.isFinite(zInt);
+    const posFlag = (pos === "fixed" || pos === "sticky") ? 2 : (pos !== "static" ? 1 : 0);
+    const createsStackCtx = hasExplicitZ || pos === "fixed" || pos === "sticky" ||
+      (parseFloat(cs.opacity) < 0.999) ||
+      (cs.transform && cs.transform !== "none") ||
+      cs.isolation === "isolate";
+    const myOrder = ++paintOrder;
+    let myKey;
+    let nextCtxKey = ctxKey;
+    let nextInheritedPos = inheritedPosLayer;
+    if (createsStackCtx) {
+      myKey = [...ctxKey, [hasExplicitZ ? zInt : 0, posFlag, myOrder]];
+      nextCtxKey = myKey;
+      nextInheritedPos = null;
+    } else if (pos !== "static") {
+      myKey = [...ctxKey, [0, posFlag, myOrder]];
+      nextInheritedPos = myKey;
+    } else {
+      myKey = inheritedPosLayer
+        ? [...inheritedPosLayer, [0, 0, myOrder]]
+        : [...ctxKey, [0, 0, myOrder]];
     }
 
     htmlNodeCount += 1;
@@ -507,23 +650,45 @@
           bounds: { x: rect.left - crop.x, y: rect.top - crop.y, width: rect.width, height: rect.height },
           style: boxStyle,
           inline_svg: cleanSvgMarkup(el, rect, cs),
+          _sk: myKey,
         });
       } else if (tag === "IMG" || tag === "CANVAS" || tag === "VIDEO") {
-        const uri = elementToDataUri(el);
-        const aid = registerPngAsset(uri);
-        const fallbackSrc = !aid && tag === "IMG" ? (el.currentSrc || el.src || null) : null;
-        vectorCount += 1;
-        vectorNodes.push({
-          id: archId,
-          dom_id: archId,
-          role: tag === "IMG" ? "image" : "canvas",
-          tag: tag.toLowerCase(),
-          name: el.getAttribute("alt") || null,
-          bounds: { x: rect.left - crop.x, y: rect.top - crop.y, width: rect.width, height: rect.height },
-          style: boxStyle,
-          asset_id: aid,
-          pending_src: fallbackSrc,
-        });
+        // Skip purely decorative blurred backdrop duplicates (e.g. Reddit blur-bg behind post image) in vector SVG
+        const isBlurredDecor = (cs.filter || "").includes("blur(") && (el.getAttribute("aria-hidden") === "true" || parseFloat(cs.opacity) < 0.7 || (el.className && String(el.className).toLowerCase().includes("blur")));
+        if (!isBlurredDecor) {
+          const uri = elementToDataUri(el);
+          const aid = registerPngAsset(uri);
+          const fallbackSrc = !aid && tag === "IMG" ? (el.currentSrc || el.src || null) : null;
+          // Inherit border-radius from an overflow-clipping wrapper (e.g. YouTube circular avatars & rounded thumbnails)
+          if (boxStyle.border_radius < 0.5) {
+            let anc = el.parentElement;
+            for (let up = 0; up < 3 && anc; up++, anc = anc.parentElement) {
+              const acs = getComputedStyle(anc);
+              const ar = parseFloat(acs.borderTopLeftRadius) || 0;
+              if (ar > 0.5 && (acs.overflow === "hidden" || acs.overflow === "clip" || acs.overflowX === "hidden")) {
+                const arect = anc.getBoundingClientRect();
+                if (Math.abs(arect.width - rect.width) <= 8 && Math.abs(arect.height - rect.height) <= 8) {
+                  boxStyle.border_radius = ar;
+                  break;
+                }
+              }
+            }
+          }
+          vectorCount += 1;
+          vectorNodes.push({
+            id: archId,
+            dom_id: archId,
+            role: tag === "IMG" ? "image" : "canvas",
+            tag: tag.toLowerCase(),
+            name: el.getAttribute("alt") || null,
+            bounds: { x: rect.left - crop.x, y: rect.top - crop.y, width: rect.width, height: rect.height },
+            style: boxStyle,
+            asset_id: aid,
+            pending_src: fallbackSrc,
+            object_fit: cs.objectFit || "contain",
+            _sk: myKey,
+          });
+        }
       } else if (tag === "INPUT" || tag === "TEXTAREA") {
         const val = el.type === "password" ? "•".repeat((el.value || "").length) : (el.value || el.placeholder || "");
         vectorCount += 1;
@@ -535,6 +700,7 @@
           text: val || null,
           bounds: { x: rect.left - crop.x, y: rect.top - crop.y, width: rect.width, height: rect.height },
           style: boxStyle,
+          _sk: myKey,
         });
       } else if (boxStyle.bg_color || boxStyle.border_color) {
         vectorCount += 1;
@@ -546,6 +712,7 @@
           href: tag === "A" ? (el.href || null) : null,
           bounds: { x: rect.left - crop.x, y: rect.top - crop.y, width: rect.width, height: rect.height },
           style: boxStyle,
+          _sk: myKey,
         });
       }
     }
@@ -575,7 +742,6 @@
       return '<img data-archura-id="' + archId + '" alt="' + alt + '" src="' + escapeAttr(uri) + '" style="' + escapeAttr(style) + '"/>';
     }
 
-    // Never emit nested <body> — serialize document.body as <div class="archura-body">!
     const lowerTag = tag === "BODY" ? "div" : tag.toLowerCase();
     let style = serializeStyle(cs, parentCs, el);
     if (inFixedHoist) {
@@ -601,7 +767,7 @@
       let slotInner = "";
       const list = assigned.length > 0 ? assigned : Array.from(el.childNodes);
       for (const ch of list) {
-        slotInner += walkHtmlAndVector(ch, parentCs, isHidden, false);
+        slotInner += walkHtmlAndVector(ch, parentCs, isHidden, false, nextClipBox, nextCtxKey, nextInheritedPos);
       }
       return slotInner;
     }
@@ -610,18 +776,27 @@
     if (tag === "TEXTAREA") {
       inner += escapeHtml(el.value || "");
     } else if (el.shadowRoot) {
+      // Collect any @font-face rules declared inside Shadow DOM styleSheets / adoptedStyleSheets!
+      try {
+        if (el.shadowRoot.styleSheets) {
+          for (const sh of el.shadowRoot.styleSheets) collectFontFacesFromSheet(sh, location.href);
+        }
+        if (el.shadowRoot.adoptedStyleSheets) {
+          for (const sh of el.shadowRoot.adoptedStyleSheets) collectFontFacesFromSheet(sh, location.href);
+        }
+      } catch (_) {}
       for (const ch of el.shadowRoot.childNodes) {
-        inner += walkHtmlAndVector(ch, cs, isHidden, false);
+        inner += walkHtmlAndVector(ch, cs, isHidden, false, nextClipBox, nextCtxKey, nextInheritedPos);
       }
     } else if (tag === "IFRAME") {
       try {
         if (el.contentDocument && el.contentDocument.body) {
-          inner += walkHtmlAndVector(el.contentDocument.body, cs, isHidden, false);
+          inner += walkHtmlAndVector(el.contentDocument.body, cs, isHidden, false, nextClipBox, nextCtxKey, nextInheritedPos);
         }
       } catch (_) {}
     } else {
       for (const ch of el.childNodes) {
-        inner += walkHtmlAndVector(ch, cs, isHidden, false);
+        inner += walkHtmlAndVector(ch, cs, isHidden, false, nextClipBox, nextCtxKey, nextInheritedPos);
       }
     }
     inner += serializePseudo(el, cs, "::after");
@@ -629,35 +804,22 @@
     return "<" + lowerTag + attrs + ">" + inner + "</" + lowerTag + ">";
   }
 
-  // Collect EVERY accessible @font-face rule (uncapped!) AND record ALL cross-origin stylesheet URLs
-  let fontFaceCss = "";
+  // Collect EVERY accessible @font-face rule from document.styleSheets AND document.adoptedStyleSheets
   try {
-    for (const sheet of document.styleSheets) {
-      try {
-        const rules = sheet.cssRules;
-        if (!rules) continue;
-        const baseHref = sheet.href || location.href;
-        for (const rule of rules) {
-          if (rule.type === CSSRule.FONT_FACE_RULE) {
-            // Resolve relative font URLs against stylesheet href so background.js can inline them as data URIs
-            const resolved = rule.cssText.replace(/url\((["']?)([^)"']+)\1\)/gi, (_m, q, rel) => {
-              if (rel.startsWith("data:") || /^https?:\/\//i.test(rel)) return `url(${q}${rel}${q})`;
-              try {
-                return `url("${new URL(rel, baseHref).href}")`;
-              } catch (_) {
-                return `url(${q}${rel}${q})`;
-              }
-            });
-            fontFaceCss += resolved + "\n";
-          }
-        }
-      } catch (_) {
-        if (sheet.href && /^https?:\/\//i.test(sheet.href)) {
-          pendingStylesheetUrls.add(sheet.href);
-        }
-      }
+    for (const sheet of document.styleSheets) collectFontFacesFromSheet(sheet, location.href);
+    if (document.adoptedStyleSheets) {
+      for (const sheet of document.adoptedStyleSheets) collectFontFacesFromSheet(sheet, location.href);
     }
   } catch (_) {}
+
+  const bodyHtml = document.body ? walkHtmlAndVector(document.body, null, false, false, rootClipBox, [], null) : "";
+  // Sort vectorNodes by exact CSS 2.1 Appendix E stacking order so fixed/sticky headers & overlays
+  // always paint on top of lower z-index scrolled content!
+  vectorNodes.sort((a, b) => compareStackKeys(a._sk || [[0, 0, 0]], b._sk || [[0, 0, 0]]));
+  for (const vn of vectorNodes) {
+    delete vn._sk;
+  }
+  let fontFaceCss = Array.from(shadowFontCssSet).join("\n");
 
   function inferFontMime(url, headerMime) {
     const h = (headerMime || "").split(";")[0].trim().toLowerCase();
@@ -728,7 +890,6 @@
     ? bodyCs.backgroundColor
     : (!isTransparent(htmlCs.backgroundColor) ? htmlCs.backgroundColor : "#ffffff");
 
-  const bodyHtml = document.body ? walkHtmlAndVector(document.body, null, false, false) : "";
   const sx = window.scrollX || 0;
   const sy = window.scrollY || 0;
   const fixedHtmlBlock = fixedLayerChunks.length > 0

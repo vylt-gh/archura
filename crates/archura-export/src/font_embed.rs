@@ -18,19 +18,32 @@ fn font_file_cache() -> &'static Mutex<HashMap<String, Option<CachedFontFile>>> 
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Builds a complete CSS `@font-face` block containing:
+#[derive(Debug, Clone)]
+pub struct EmbeddedFonts {
+    /// Complete `@font-face` CSS rules (web + local OS fonts) with base64 `data:font/...` binaries.
+    pub css: String,
+    /// Maps raw CSS `font-family` stacks whose explicit names weren't installed locally
+    /// (e.g. `-apple-system, "Segoe UI", ..., sans-serif` on Linux) to a stack prefixed with
+    /// the real embedded OS font family resolved by fontconfig (e.g. `'Noto Sans', ...`).
+    pub stack_rewrites: HashMap<String, String>,
+}
+
+/// Builds a complete CSS `@font-face` block plus font-stack rewrites for generic fallback fonts:
 /// 1. Every web `@font-face` rule already captured & inlined in `doc.font_face_css` (uncapped).
 /// 2. Every local OS/terminal font family referenced by nodes in `doc.root` that is not already
 ///    declared in `doc.font_face_css`, resolved via `fc-match` and base64-inlined directly from disk.
-pub fn build_embedded_font_css(doc: &ArchuraDoc) -> String {
+/// 3. For system font stacks where none of the named families exist locally (e.g. Windows/macOS
+///    stacks on Linux), resolves the generic family (`sans-serif` / `serif` / `monospace`) via
+///    `fc-match` to the exact OS font the browser actually rendered, embeds its binary under its
+///    true family name, and records a stack rewrite so SVG/HTML render identically everywhere.
+pub fn build_embedded_fonts(doc: &ArchuraDoc) -> EmbeddedFonts {
     let mut css = String::new();
     let mut declared_lower = BTreeSet::new();
+    let mut stack_rewrites = HashMap::new();
 
     if let Some(ref web_css) = doc.font_face_css
         && !web_css.trim().is_empty()
     {
-        // Safety net: inline any remaining remote http(s):// font URLs that weren't already
-        // inlined in browser context (e.g. older archive, CDP, or cross-origin failure)
         let inlined_web_css = inline_remaining_remote_font_urls(web_css.trim());
         css.push_str(&inlined_web_css);
         css.push('\n');
@@ -39,26 +52,90 @@ pub fn build_embedded_font_css(doc: &ArchuraDoc) -> String {
         }
     }
 
-    // Collect every distinct (primary_family, weight_bucket, italic) used in the document tree
-    let mut needed: BTreeSet<(String, u16, bool)> = BTreeSet::new();
-    collect_used_fonts(&doc.root, &mut needed);
+    // Collect every distinct (raw_stack, weight_bucket, italic) used in the document tree
+    let mut raw_stacks: BTreeSet<(String, u16, bool)> = BTreeSet::new();
+    collect_used_font_stacks(&doc.root, &mut raw_stacks);
 
-    for (family, weight, italic) in needed {
-        let lower = family.to_ascii_lowercase();
-        if is_generic_css_family(&lower) || declared_lower.contains(&lower) {
+    let mut embedded_keys: BTreeSet<(String, u16, bool)> = BTreeSet::new();
+
+    for (stack, weight, italic) in raw_stacks {
+        let parts: Vec<&str> = stack
+            .split(',')
+            .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+            .filter(|f| !f.is_empty())
+            .collect();
+
+        // If any explicit family in this stack is already declared via captured web @font-face, nothing to add
+        if parts.iter().any(|f| {
+            let l = f.to_ascii_lowercase();
+            !is_generic_css_family(&l) && declared_lower.contains(&l)
+        }) {
             continue;
         }
-        if let Some(cached) = resolve_and_load_local_font(&family, weight, italic) {
-            let escaped_fam = family.replace('\'', "");
-            let style = if italic { "italic" } else { "normal" };
-            css.push_str(&format!(
-                "@font-face {{ font-family: '{escaped_fam}'; font-weight: {weight}; font-style: {style}; src: url('data:{};base64,{}') format('{}'); }}\n",
-                cached.mime, cached.b64, cached.format
-            ));
+
+        // Walk explicit non-generic families in priority order until an installed local font matches
+        let mut resolved_exact: Option<String> = None;
+        for &fam in &parts {
+            let lower = fam.to_ascii_lowercase();
+            if is_generic_css_family(&lower) {
+                continue;
+            }
+            if resolve_font_path(fam, weight, italic).is_some() {
+                resolved_exact = Some(fam.to_string());
+                break;
+            }
+        }
+
+        if let Some(fam) = resolved_exact {
+            let key = (fam.to_ascii_lowercase(), weight, italic);
+            if embedded_keys.insert(key)
+                && let Some(cached) = resolve_and_load_local_font(&fam, weight, italic)
+            {
+                let escaped_fam = fam.replace('\'', "");
+                let style = if italic { "italic" } else { "normal" };
+                css.push_str(&format!(
+                    "@font-face {{ font-family: '{escaped_fam}'; font-weight: {weight}; font-style: {style}; src: url('data:{};base64,{}') format('{}'); }}\n",
+                    cached.mime, cached.b64, cached.format
+                ));
+            }
+            continue;
+        }
+
+        // No explicit family in the stack exists locally — resolve the generic fallback
+        // (sans-serif / serif / monospace / system-ui) via fontconfig to the exact OS font rendered!
+        let generic_target = parts
+            .iter()
+            .find_map(|f| map_generic_to_fc(&f.to_ascii_lowercase()))
+            .unwrap_or("sans-serif");
+        if let Some((real_family, cached)) =
+            resolve_and_load_generic_font(generic_target, weight, italic)
+        {
+            let key = (real_family.to_ascii_lowercase(), weight, italic);
+            if !declared_lower.contains(&real_family.to_ascii_lowercase())
+                && embedded_keys.insert(key)
+            {
+                let escaped_fam = real_family.replace('\'', "");
+                let style = if italic { "italic" } else { "normal" };
+                css.push_str(&format!(
+                    "@font-face {{ font-family: '{escaped_fam}'; font-weight: {weight}; font-style: {style}; src: url('data:{};base64,{}') format('{}'); }}\n",
+                    cached.mime, cached.b64, cached.format
+                ));
+            }
+            let escaped_fam = real_family.replace('\'', "");
+            stack_rewrites
+                .entry(stack.clone())
+                .or_insert_with(|| format!("'{escaped_fam}', {stack}"));
         }
     }
 
-    css
+    EmbeddedFonts {
+        css,
+        stack_rewrites,
+    }
+}
+
+pub fn build_embedded_font_css(doc: &ArchuraDoc) -> String {
+    build_embedded_fonts(doc).css
 }
 
 /// Fetches any remaining remote `http(s)://` font URLs inside `@font-face` CSS rules and replaces
@@ -164,37 +241,49 @@ pub fn extract_remote_font_urls(css: &str) -> BTreeSet<String> {
 }
 
 /// Measures the exact OpenType baseline ratio `ascender / (ascender - descender)` for `family`
-/// via `ttf-parser` on the resolved font binary (cached per family).
+/// via `ttf-parser` on the resolved font binary (cached per family), falling back to the generic
+/// fontconfig match when none of the named families exist locally.
 pub fn measure_ascender_ratio(family: &str) -> Option<f32> {
-    let primary = primary_font_family(family)?;
-    resolve_and_load_local_font(&primary, 400, false).and_then(|f| f.ascender_ratio)
+    for part in family.split(',') {
+        let fam = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if fam.is_empty() || is_generic_css_family(&fam.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(r) =
+            resolve_and_load_local_font(fam, 400, false).and_then(|f| f.ascender_ratio)
+        {
+            return Some(r);
+        }
+    }
+    let generic = family
+        .split(',')
+        .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+        .find_map(|f| map_generic_to_fc(&f.to_ascii_lowercase()))
+        .unwrap_or("sans-serif");
+    resolve_and_load_generic_font(generic, 400, false).and_then(|(_, f)| f.ascender_ratio)
 }
 
-fn collect_used_fonts(node: &UiNode, out: &mut BTreeSet<(String, u16, bool)>) {
+fn collect_used_font_stacks(node: &UiNode, out: &mut BTreeSet<(String, u16, bool)>) {
     if let Some(ref stack) = node.style.font_family
         && (node.display_text().is_some() || node.id == "root")
     {
-        for part in stack.split(',') {
-            let fam = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-            if !fam.is_empty() && !is_generic_css_family(&fam.to_ascii_lowercase()) {
-                let w = if node.style.font_weight >= 600 { 700 } else { 400 };
-                out.insert((fam.to_string(), w, node.style.italic));
-                // Embed the first concrete resolvable family in each CSS stack
-                break;
-            }
-        }
+        let w = if node.style.font_weight >= 600 { 700 } else { 400 };
+        out.insert((stack.clone(), w, node.style.italic));
     }
     for c in &node.children {
-        collect_used_fonts(c, out);
+        collect_used_font_stacks(c, out);
     }
 }
 
-fn primary_font_family(stack: &str) -> Option<String> {
-    stack
-        .split(',')
-        .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\'').trim())
-        .find(|f| !f.is_empty() && !is_generic_css_family(&f.to_ascii_lowercase()))
-        .map(String::from)
+fn map_generic_to_fc(lower: &str) -> Option<&'static str> {
+    match lower {
+        "monospace" | "ui-monospace" => Some("monospace"),
+        "serif" | "ui-serif" => Some("serif"),
+        "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" | "blinkmacsystemfont" => {
+            Some("sans-serif")
+        }
+        _ => None,
+    }
 }
 
 fn is_generic_css_family(lower: &str) -> bool {
@@ -251,7 +340,70 @@ fn resolve_and_load_local_font(family: &str, weight: u16, italic: bool) -> Optio
 
 fn load_local_font_uncached(family: &str, weight: u16, italic: bool) -> Option<CachedFontFile> {
     let path = resolve_font_path(family, weight, italic)?;
-    let bytes = std::fs::read(&path).ok()?;
+    load_font_file_from_path(&path)
+}
+
+fn generic_font_cache() -> &'static Mutex<HashMap<String, Option<(String, CachedFontFile)>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<(String, CachedFontFile)>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn resolve_and_load_generic_font(
+    generic: &str,
+    weight: u16,
+    italic: bool,
+) -> Option<(String, CachedFontFile)> {
+    let key = format!("generic|{generic}|{weight}|{italic}");
+    if let Ok(guard) = generic_font_cache().lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+    let loaded = resolve_generic_font_path(generic, weight, italic)
+        .and_then(|(real_fam, path)| load_font_file_from_path(&path).map(|f| (real_fam, f)));
+    if let Ok(mut guard) = generic_font_cache().lock() {
+        guard.insert(key, loaded.clone());
+    }
+    loaded
+}
+
+fn resolve_generic_font_path(generic: &str, weight: u16, italic: bool) -> Option<(String, PathBuf)> {
+    #[cfg(target_os = "linux")]
+    {
+        let fc_weight = if weight >= 600 { "bold" } else { "regular" };
+        let fc_slant = if italic { "italic" } else { "roman" };
+        let pattern = format!("{generic}:weight={fc_weight}:slant={fc_slant}");
+        let out = Command::new("fc-match")
+            .args(["-f", "%{file}\n%{family}", &pattern])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut lines = txt.lines();
+        let file = lines.next()?.trim();
+        let matched_fam = lines.next().unwrap_or("").trim();
+        if file.is_empty() || matched_fam.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(file);
+        if path.exists() {
+            Some((matched_fam.to_string(), path))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (generic, weight, italic);
+        None
+    }
+}
+
+fn load_font_file_from_path(path: &PathBuf) -> Option<CachedFontFile> {
+    let bytes = std::fs::read(path).ok()?;
     if bytes.is_empty() {
         return None;
     }

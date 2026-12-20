@@ -163,8 +163,20 @@ async function inlineCrossOriginAssets(snap) {
         html = html.split(escaped).join(fetched.dataUri);
       }
     }
+    // Also patch inline <svg> markup inside vector_nodes (e.g. avatar <image href="https://..."> inside SVG!)
     if (Array.isArray(snap.vector_nodes)) {
       for (const vn of snap.vector_nodes) {
+        if (vn.inline_svg) {
+          for (const [origUrl, fetched] of fetchedByUrl.entries()) {
+            const escaped = origUrl.replace(/&/g, "&amp;");
+            if (vn.inline_svg.includes(origUrl)) {
+              vn.inline_svg = vn.inline_svg.split(origUrl).join(fetched.dataUri);
+            }
+            if (escaped !== origUrl && vn.inline_svg.includes(escaped)) {
+              vn.inline_svg = vn.inline_svg.split(escaped).join(fetched.dataUri);
+            }
+          }
+        }
         if (!vn.asset_id && vn.pending_src && fetchedByUrl.has(vn.pending_src)) {
           const pngB64 = await blobToPngBase64(fetchedByUrl.get(vn.pending_src).blob);
           if (pngB64) {

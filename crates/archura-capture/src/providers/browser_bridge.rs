@@ -93,6 +93,7 @@ fn request_dom_from_bridge(
     sock_path: &str,
     window_title: &str,
     crop: Option<Rect>,
+    win_rect: Rect,
 ) -> Result<BridgeReply> {
     let mut stream = UnixStream::connect(sock_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(25)))?;
@@ -104,6 +105,8 @@ fn request_dom_from_bridge(
             "y": r.y,
             "width": r.width,
             "height": r.height,
+            "window_width": win_rect.width,
+            "window_height": win_rect.height,
         })
     });
     let req = serde_json::json!({
@@ -174,7 +177,12 @@ impl DomProvider for BrowserBridgeProvider {
 
         // Adjust crop Y slightly if user dragged inside the browser client rect to account for
         // browser top chrome (~76px tab+address bar when not fullscreen) only when crop is set.
-        let reply = request_dom_from_bridge(&bridge.socket_path, &target.title, crop_in_window)?;
+        let reply = request_dom_from_bridge(
+            &bridge.socket_path,
+            &target.title,
+            crop_in_window,
+            target.effective_rect(),
+        )?;
         if !reply.ok {
             tracing::debug!(
                 "browser-bridge returned error for `{}`: {:?}",

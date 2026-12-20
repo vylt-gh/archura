@@ -1,7 +1,10 @@
 use crate::font_embed;
 use archura_core::{ArchuraDoc, Color, Role, TextAlign, UiNode};
 use base64::Engine as _;
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 /// Renders a real, layered, Inkscape/Figma-editable vector SVG from an `ArchuraDoc`:
 /// - Never collapses DOM objects into a single flat image!
@@ -17,13 +20,27 @@ pub fn render_svg(doc: &ArchuraDoc) -> String {
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 {w:.1} {h:.1}" width="{w:.0}" height="{h:.0}">"#
     );
 
-    // Embed real @font-face font binaries directly inside SVG <defs><style> so SVGs render
-    // identically offline and on machines without the original fonts installed!
-    let embedded_font_css = font_embed::build_embedded_font_css(doc);
-    if !embedded_font_css.trim().is_empty() {
-        let safe_css = embedded_font_css.replace("]]>", "]]]]><![CDATA[>");
-        let _ = writeln!(out, "  <defs>\n    <style><![CDATA[\n{safe_css}\n    ]]></style>\n  </defs>");
+    // Embed real @font-face font binaries, viewport clipPath, and rounded/circular image clipPaths inside <defs>
+    let embedded_fonts = font_embed::build_embedded_fonts(doc);
+    let mut img_clips: Vec<(String, f32, f32, f32, f32, f32)> = Vec::new();
+    collect_rounded_image_clips(&doc.root, doc, &mut img_clips);
+
+    let _ = writeln!(out, "  <defs>");
+    let _ = writeln!(
+        out,
+        r#"    <clipPath id="archura-viewport"><rect x="0" y="0" width="{w:.1}" height="{h:.1}"/></clipPath>"#
+    );
+    for (clip_id, x, y, iw, ih, rx) in &img_clips {
+        let _ = writeln!(
+            out,
+            r#"    <clipPath id="{clip_id}"><rect x="{x:.1}" y="{y:.1}" width="{iw:.1}" height="{ih:.1}" rx="{rx:.1}" ry="{rx:.1}"/></clipPath>"#
+        );
     }
+    if !embedded_fonts.css.trim().is_empty() {
+        let safe_css = embedded_fonts.css.replace("]]>", "]]]]><![CDATA[>");
+        let _ = writeln!(out, "    <style><![CDATA[\n{safe_css}\n    ]]></style>");
+    }
+    let _ = writeln!(out, "  </defs>");
 
     let root_bg = doc
         .root
@@ -47,21 +64,55 @@ pub fn render_svg(doc: &ArchuraDoc) -> String {
             r#"  <image id="chrome-layer" x="0" y="0" width="{w:.1}" height="{h:.1}" preserveAspectRatio="none" href="data:image/png;base64,{b64}"/>"#
         );
         let _ = writeln!(out, r#"  <g id="dom-text">"#);
-        emit_chrome_text_nodes(&doc.root, &mut out);
+        emit_chrome_text_nodes(&doc.root, &embedded_fonts.stack_rewrites, &mut out);
         let _ = writeln!(out, "  </g>");
         out.push_str("</svg>\n");
         return out;
     }
 
     // Pure layered vector DOM mode (Browser Bridge, CDP, Firefox BiDi, Terminal, or pure AT-SPI)
-    let _ = writeln!(out, r#"  <g id="dom-layers">"#);
-    emit_vector_node(&doc.root, doc, true, &mut out);
+    let _ = writeln!(out, r#"  <g id="dom-layers" clip-path="url(#archura-viewport)">"#);
+    emit_vector_node(&doc.root, doc, true, &embedded_fonts.stack_rewrites, &mut out);
     let _ = writeln!(out, "  </g>");
     out.push_str("</svg>\n");
     out
 }
 
-fn emit_vector_node(ui: &UiNode, doc: &ArchuraDoc, is_root: bool, out: &mut String) {
+fn collect_rounded_image_clips(
+    ui: &UiNode,
+    doc: &ArchuraDoc,
+    out: &mut Vec<(String, f32, f32, f32, f32, f32)>,
+) {
+    let b = ui.bounds;
+    if !b.is_empty()
+        && ui.style.border_radius > 0.5
+        && !ui.states.redacted
+        && ui.inline_svg.is_none()
+        && let Some(aid) = ui.asset_id()
+        && doc.get_asset(aid).is_some()
+    {
+        let rx = ui.style.border_radius.clamp(0.0, b.width.min(b.height) * 0.5);
+        out.push((
+            format!("img-clip-{}", escape_xml(&ui.id)),
+            b.x,
+            b.y,
+            b.width,
+            b.height,
+            rx,
+        ));
+    }
+    for c in &ui.children {
+        collect_rounded_image_clips(c, doc, out);
+    }
+}
+
+fn emit_vector_node(
+    ui: &UiNode,
+    doc: &ArchuraDoc,
+    is_root: bool,
+    stack_rewrites: &HashMap<String, String>,
+    out: &mut String,
+) {
     let b = ui.bounds;
 
     if !is_root && !b.is_empty() {
@@ -77,9 +128,10 @@ fn emit_vector_node(ui: &UiNode, doc: &ArchuraDoc, is_root: bool, out: &mut Stri
             return;
         }
 
-        // 1. Inline vector <svg> captured from webpage — preserve viewBox & fill so Inkscape renders icons identically!
+        // 1. Inline vector <svg> captured from webpage — preserve viewBox & fill and inline any remote <image href="https://...">
         if let Some(ref svg_xml) = ui.inline_svg {
-            let (vb_attr, fill_attr, inner) = extract_svg_parts(svg_xml);
+            let inlined_xml = inline_remote_svg_hrefs(svg_xml);
+            let (vb_attr, fill_attr, inner) = extract_svg_parts(&inlined_xml);
             let _ = writeln!(
                 out,
                 r#"    <svg id="{id}" data-role="Svg" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"{vb_attr}{fill_attr} overflow="visible">{inner}</svg>"#,
@@ -88,14 +140,24 @@ fn emit_vector_node(ui: &UiNode, doc: &ArchuraDoc, is_root: bool, out: &mut Stri
             return;
         }
 
-        // 2. Raster image / canvas / icon asset
+        // 2. Raster image / canvas / icon asset (respecting CSS object-fit AND border-radius clipPath!)
         if let Some(asset_id) = ui.asset_id()
             && let Some(png_bytes) = doc.get_asset(asset_id)
         {
             let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+            let par = match ui.raw_attrs.get("object_fit").map(String::as_str) {
+                Some("cover") => "xMidYMid slice",
+                Some("fill") => "none",
+                _ => "xMidYMid meet",
+            };
+            let clip_attr = if ui.style.border_radius > 0.5 {
+                format!(r#" clip-path="url(#img-clip-{id})""#)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                r#"    <image id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" preserveAspectRatio="xMidYMid meet" href="data:image/png;base64,{b64}"/>"#,
+                r#"    <image id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" preserveAspectRatio="{par}"{clip_attr} href="data:image/png;base64,{b64}"/>"#,
                 b.x, b.y, b.width, b.height
             );
             return;
@@ -137,7 +199,7 @@ fn emit_vector_node(ui: &UiNode, doc: &ArchuraDoc, is_root: bool, out: &mut Stri
         if ui.children.is_empty()
             && let Some(txt) = ui.display_text()
         {
-            emit_text_element(ui, txt, out);
+            emit_text_element(ui, txt, stack_rewrites, out);
         }
     } else if is_root
         && ui.children.is_empty()
@@ -155,11 +217,15 @@ fn emit_vector_node(ui: &UiNode, doc: &ArchuraDoc, is_root: bool, out: &mut Stri
     }
 
     for child in &ui.children {
-        emit_vector_node(child, doc, false, out);
+        emit_vector_node(child, doc, false, stack_rewrites, out);
     }
 }
 
-fn emit_chrome_text_nodes(ui: &UiNode, out: &mut String) {
+fn emit_chrome_text_nodes(
+    ui: &UiNode,
+    stack_rewrites: &HashMap<String, String>,
+    out: &mut String,
+) {
     let b = ui.bounds;
     if ui.states.redacted && !b.is_empty() {
         let id = escape_xml(&ui.id);
@@ -175,14 +241,19 @@ fn emit_chrome_text_nodes(ui: &UiNode, out: &mut String) {
         && !b.is_empty()
         && let Some(txt) = ui.display_text()
     {
-        emit_text_element(ui, txt, out);
+        emit_text_element(ui, txt, stack_rewrites, out);
     }
     for child in &ui.children {
-        emit_chrome_text_nodes(child, out);
+        emit_chrome_text_nodes(child, stack_rewrites, out);
     }
 }
 
-fn emit_text_element(ui: &UiNode, txt: &str, out: &mut String) {
+fn emit_text_element(
+    ui: &UiNode,
+    txt: &str,
+    stack_rewrites: &HashMap<String, String>,
+    out: &mut String,
+) {
     let b = ui.bounds;
     let id = escape_xml(&ui.id);
     let fg = ui
@@ -196,7 +267,11 @@ fn emit_text_element(ui: &UiNode, txt: &str, out: &mut String) {
         })
         .to_hex();
     let fam_raw = ui.style.font_family.as_deref().unwrap_or("sans-serif");
-    let fam = escape_xml(fam_raw);
+    let fam_effective = stack_rewrites
+        .get(fam_raw)
+        .map(String::as_str)
+        .unwrap_or(fam_raw);
+    let fam = escape_xml(fam_effective);
     let fs = ui.style.font_size.clamp(8.0, 96.0);
     let fw = ui.style.font_weight;
     let ascender_ratio = font_embed::measure_ascender_ratio(fam_raw).unwrap_or(0.78);
@@ -218,20 +293,22 @@ fn emit_text_element(ui: &UiNode, txt: &str, out: &mut String) {
     };
 
     let lines: Vec<&str> = txt.lines().collect();
+    // Use xml:space="preserve" so leading/trailing spaces between adjacent styled runs (e.g. terminals)
+    // are never collapsed by SVG parsers!
     if lines.len() <= 1 {
         let vpad = ((b.height - fs).max(0.0)) * 0.5;
         let baseline_y = b.y + vpad + (fs * ascender_ratio);
         let _ = writeln!(
             out,
-            r#"    <text id="{id}-text" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}" font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}>{}</text>"#,
-            escape_xml(txt.trim_end())
+            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}" font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}>{}</text>"#,
+            escape_xml(txt)
         );
     } else {
         let line_h = fs * 1.28;
         let start_y = b.y + (fs * ascender_ratio);
         let _ = write!(
             out,
-            r#"    <text id="{id}-text" x="{tx:.1}" y="{start_y:.1}" text-anchor="{anchor}" fill="{fg}" font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}>"#
+            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{start_y:.1}" text-anchor="{anchor}" fill="{fg}" font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}>"#
         );
         for (idx, line) in lines.iter().enumerate() {
             let dy = if idx == 0 { 0.0 } else { line_h };
@@ -278,6 +355,91 @@ fn extract_xml_attr(open_tag: &str, attr_name: &str) -> Option<String> {
     let after = &rest[1..];
     let end = after.find(quote)?;
     Some(after[..end].to_string())
+}
+
+fn remote_svg_img_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Rust-side safety net: inlines any remaining remote `href="https?://..."` inside nested `<svg>`
+/// markup (e.g. avatar `<image href="https://...">` inside Reddit SVG badges) as base64 data URIs
+/// so exported SVGs/PDFs are 100% self-contained with zero network dependencies or `usvg` warnings.
+fn inline_remote_svg_hrefs(svg_xml: &str) -> String {
+    if !svg_xml.contains("http://") && !svg_xml.contains("https://") {
+        return svg_xml.to_string();
+    }
+    let mut out = svg_xml.to_string();
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = out[pos..].find("href=") {
+        let val_start = pos + rel + 5;
+        let rest = &out[val_start..];
+        let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            pos = val_start;
+            continue;
+        };
+        let after = &rest[1..];
+        let Some(end) = after.find(quote) else {
+            break;
+        };
+        let raw_attr = &after[..end];
+        if raw_attr.starts_with("http://") || raw_attr.starts_with("https://") {
+            let unescaped_url = raw_attr.replace("&amp;", "&");
+            if let Some(data_uri) = fetch_remote_image_cached(&unescaped_url) {
+                replacements.push((raw_attr.to_string(), data_uri));
+            }
+        }
+        pos = val_start + 1 + end + 1;
+    }
+    for (raw_attr, data_uri) in replacements {
+        out = out.replace(&raw_attr, &data_uri);
+    }
+    out
+}
+
+fn fetch_remote_image_cached(url: &str) -> Option<String> {
+    if let Ok(guard) = remote_svg_img_cache().lock()
+        && let Some(cached) = guard.get(url)
+    {
+        return cached.clone();
+    }
+    let loaded = fetch_remote_image_uncached(url);
+    if let Ok(mut guard) = remote_svg_img_cache().lock() {
+        guard.insert(url.to_string(), loaded.clone());
+    }
+    loaded
+}
+
+fn fetch_remote_image_uncached(url: &str) -> Option<String> {
+    let out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "6", url])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > 10_000_000 {
+        return None;
+    }
+    // Sniff actual magic bytes (servers like Reddit serve WebP even on `.png?auto=webp` URLs!)
+    // and decode to PNG if needed so `usvg`/`resvg` + Inkscape always render cleanly.
+    let bytes = &out.stdout;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        return Some(format!("data:image/png;base64,{b64}"));
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        return Some(format!("data:image/jpeg;base64,{b64}"));
+    }
+    // Transcode WebP/GIF/other formats to universal PNG via the `image` crate
+    if let Ok(img) = image::load_from_memory(bytes) {
+        let mut png_buf = Vec::new();
+        let mut cur = std::io::Cursor::new(&mut png_buf);
+        if img.write_to(&mut cur, image::ImageFormat::Png).is_ok() {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_buf);
+            return Some(format!("data:image/png;base64,{b64}"));
+        }
+    }
+    None
 }
 
 pub fn escape_xml(s: &str) -> String {

@@ -287,4 +287,91 @@ mod tests {
         assert_eq!(rendered.get_pixel(330, 80).0, [accent.r, accent.g, accent.b, 255]);
         assert_eq!(rendered.get_pixel(100, 185).0, [redact.r, redact.g, redact.b, 255]);
     }
+
+    #[test]
+    fn live_audit_edge_cases_regression() {
+        let manifest = CaptureManifest {
+            format_version: FORMAT_VERSION.into(),
+            captured_at: Utc::now(),
+            os: "linux".into(),
+            backend: "test".into(),
+            dom_source: DomSource::Terminal {
+                emulator: "kitty".into(),
+            },
+            app_name: "kitty".into(),
+            window_title: "Edge Cases".into(),
+            original_width: 400.0,
+            original_height: 200.0,
+            scale_factor: 1.0,
+            capture_mode: CaptureMode::ActiveWindow,
+            crop_rect: None,
+            notes: vec![],
+        };
+
+        let mut root = UiNode::new("root", Role::Window, Rect::new(0.0, 0.0, 400.0, 200.0));
+        root.style.bg_color = Some(Color::rgb(14, 17, 19));
+
+        // 1. Adjacent styled runs on the same y-line with trailing/leading space + uninstalled CSS font stack
+        let mut run1 = UiNode::new("r1", Role::Text, Rect::new(10.0, 20.0, 60.0, 16.0));
+        run1.text = Some("hello ".into());
+        run1.style.font_family = Some(r#"-apple-system, "NonExistentFontXYZ", sans-serif"#.into());
+
+        let mut run2 = UiNode::new("r2", Role::Text, Rect::new(70.0, 20.0, 60.0, 16.0));
+        run2.text = Some("world".into());
+        run2.style.font_family = Some(r#"-apple-system, "NonExistentFontXYZ", sans-serif"#.into());
+
+        // 2. Circular avatar image with object-fit: cover
+        let mut img = UiNode::new("avatar", Role::Image, Rect::new(200.0, 20.0, 40.0, 40.0));
+        img.style.border_radius = 9999.0;
+        img.raw_attrs.insert("object_fit".into(), "cover".into());
+        img.source = archura_core::ContentSource::HybridImage {
+            asset_id: "av1".into(),
+        };
+
+        root.children.push(run1);
+        root.children.push(run2);
+        root.children.push(img);
+
+        let mut doc = ArchuraDoc::new(manifest, root);
+        // Valid 2x2 PNG asset
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 79, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        doc.add_asset("av1", png_bytes);
+        // Body text literally mentions "data:font/" — html.rs must still inject @font-face into <style>!
+        doc.dom_html = Some(
+            "<!DOCTYPE html><html><head><style>body{margin:0;}</style></head><body><p>data:font/ literal text</p></body></html>".into(),
+        );
+
+        let svg = svg::render_svg(&doc);
+        assert!(svg.contains(r#"clipPath id="archura-viewport""#));
+        assert!(svg.contains(r#"clipPath id="img-clip-avatar""#));
+        assert!(svg.contains(r#"rx="20.0" ry="20.0""#));
+        assert!(svg.contains(r#"preserveAspectRatio="xMidYMid slice""#));
+        assert!(svg.contains(r#"clip-path="url(#img-clip-avatar)""#));
+        assert!(svg.contains(r#"xml:space="preserve""#));
+        assert!(svg.contains(">hello </text>"));
+
+        // On Linux with fontconfig, generic sans-serif resolves & embeds a real font binary in BOTH SVG and HTML
+        #[cfg(target_os = "linux")]
+        {
+            assert!(svg.contains("@font-face"), "expected generic OS font @font-face in SVG");
+            assert!(svg.contains("data:font/"), "expected base64 font binary in SVG");
+            let html = html::render_html(&doc);
+            let style_block = html
+                .split("<style>")
+                .nth(1)
+                .and_then(|s| s.split("</style>").next())
+                .unwrap_or("");
+            assert!(
+                style_block.contains("data:font/"),
+                "expected @font-face binary injected into <style> even when body mentions data:font/"
+            );
+        }
+
+        // Markdown keeps same-line spans on one line instead of splitting into paragraphs
+        let md = markdown::render_markdown(&doc);
+        assert!(md.contains("hello world"), "expected joined line in md, got:\n{md}");
+    }
 }
