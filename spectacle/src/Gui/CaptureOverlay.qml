@@ -590,6 +590,20 @@ MouseArea {
                     visible: action.enabled
                     action: CopyImageAction {}
                 }
+                ToolButton {
+                    display: TtToolButton.TextBesideIcon
+                    visible: !SpectacleCore.videoMode
+                    icon.name: "text-html"
+                    text: i18n("HTML")
+                    onClicked: DomCaptureManager.acceptAndExport("html")
+                }
+                ToolButton {
+                    display: TtToolButton.TextBesideIcon
+                    visible: !SpectacleCore.videoMode
+                    icon.name: "image-svg+xml"
+                    text: i18n("SVG")
+                    onClicked: DomCaptureManager.acceptAndExport("svg")
+                }
                  
                 ToolButton {
                     display: TtToolButton.IconOnly
@@ -626,6 +640,20 @@ MouseArea {
                 ToolButton {
                     visible: action.enabled
                     action: CopyImageAction {}
+                }
+                ToolButton {
+                    display: TtToolButton.TextBesideIcon
+                    visible: !SpectacleCore.videoMode
+                    icon.name: "text-html"
+                    text: i18n("HTML")
+                    onClicked: DomCaptureManager.acceptAndExport("html")
+                }
+                ToolButton {
+                    display: TtToolButton.TextBesideIcon
+                    visible: !SpectacleCore.videoMode
+                    icon.name: "image-svg+xml"
+                    text: i18n("SVG")
+                    onClicked: DomCaptureManager.acceptAndExport("svg")
                 }
                  
                 ToolButton {

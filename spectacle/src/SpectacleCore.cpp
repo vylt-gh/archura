@@ -179,6 +179,9 @@ SpectacleCore::SpectacleCore(QObject *parent)
             SpectacleWindow::setVisibilityForAll(QWindow::Hidden);
             deleteWindows();
             auto exportActions = actions & ExportManager::AnyAction ? actions : autoExportActions();
+            if (DomCaptureManager::instance()->hasPendingQuickExport()) {
+                exportActions = ExportManager::NoActions;
+            }
             if (m_ocrExportInProgress) {
                 if (Settings::closeAfterOcr()) {
                     exportActions.setFlag(ExportManager::Action::Save, false);

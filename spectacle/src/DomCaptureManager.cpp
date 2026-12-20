@@ -5,6 +5,7 @@
 #include "DomCaptureManager.h"
 #include "ExportManager.h"
 #include "Gui/InlineMessageModel.h"
+#include "Gui/SelectionEditor.h"
 #include "ImageMetaData.h"
 #include "SpectacleCore.h"
 #include "settings.h"
@@ -14,6 +15,7 @@
 
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -43,6 +45,10 @@ DomCaptureManager::~DomCaptureManager()
     if (m_upscaleProc && m_upscaleProc->state() != QProcess::NotRunning) {
         m_upscaleProc->kill();
         m_upscaleProc->waitForFinished(500);
+    }
+    if (m_exportProc && m_exportProc->state() != QProcess::NotRunning) {
+        m_exportProc->kill();
+        m_exportProc->waitForFinished(500);
     }
     if (s_domInstance == this) {
         s_domInstance = nullptr;
@@ -269,6 +275,141 @@ void DomCaptureManager::saveAsHtml()
 void DomCaptureManager::saveAsSvg()
 {
     saveAsWithFormat(u"svg"_s, u"image/svg+xml"_s);
+}
+
+QString DomCaptureManager::defaultExportPath(const QString &format) const
+{
+    auto *exportMgr = ExportManager::instance();
+    QUrl dirUrl = Settings::self()->lastImageSaveAsLocation().adjusted(QUrl::RemoveFilename);
+    if (!dirUrl.isValid() || (dirUrl.isLocalFile() && !QDir(dirUrl.toLocalFile()).exists())) {
+        dirUrl = QUrl::fromLocalFile(ExportManager::defaultSaveLocation());
+    }
+    const QString baseDir = dirUrl.toLocalFile();
+    QDir().mkpath(baseDir);
+
+    const QString baseName = ExportManager::formattedFilename(
+        Settings::imageFilenameTemplate(),
+        exportMgr->timestamp(),
+        ImageMetaData::windowTitle(exportMgr->image()),
+        dirUrl);
+    QString candidate = QDir(baseDir).filePath(baseName + u"."_s + format);
+    if (QFileInfo::exists(candidate)) {
+        for (int i = 1; i < 1000; ++i) {
+            const QString numbered = QDir(baseDir).filePath(u"%1-%2.%3"_s.arg(baseName).arg(i).arg(format));
+            if (!QFileInfo::exists(numbered)) {
+                candidate = numbered;
+                break;
+            }
+        }
+    }
+    return candidate;
+}
+
+void DomCaptureManager::quickHtml()
+{
+    quickExport(u"html"_s, u"text/html"_s);
+}
+
+void DomCaptureManager::quickSvg()
+{
+    quickExport(u"svg"_s, u"image/svg+xml"_s);
+}
+
+void DomCaptureManager::acceptAndExport(const QString &format)
+{
+    const QString fmt = format.toLower();
+    if (fmt != u"svg"_s && fmt != u"html"_s) {
+        return;
+    }
+    m_pendingQuickFormat = fmt;
+    Q_EMIT domStateChanged();
+
+    const bool accepted = SelectionEditor::instance()->acceptSelection(ExportManager::NoActions);
+    if (!accepted) {
+        m_pendingQuickFormat.clear();
+        Q_EMIT domStateChanged();
+        return;
+    }
+
+    const QString mime = fmt == u"svg"_s ? u"image/svg+xml"_s : u"text/html"_s;
+    whenReady([this, fmt, mime]() {
+        m_pendingQuickFormat.clear();
+        quickExport(fmt, mime);
+    });
+}
+
+void DomCaptureManager::quickExport(const QString &format, const QString &mimeType)
+{
+    if (m_busy) {
+        whenReady([this, format, mimeType]() {
+            quickExport(format, mimeType);
+        });
+        return;
+    }
+    if (m_exporting) {
+        return;
+    }
+    if (!m_hasDom || m_currentArchivePath.isEmpty() || !QFileInfo::exists(m_currentArchivePath)) {
+        InlineMessageModel::instance()->push(
+            InlineMessageModel::Warning,
+            i18n("No DOM available for this capture — cannot export %1.", format.toUpper()));
+        return;
+    }
+    const QString bin = archuraBinaryPath();
+    if (bin.isEmpty()) {
+        InlineMessageModel::instance()->push(
+            InlineMessageModel::Error,
+            i18n("Archura CLI binary not found."));
+        return;
+    }
+
+    const QString outPath = defaultExportPath(format);
+    m_exporting = true;
+    Q_EMIT domStateChanged();
+
+    auto *proc = new QProcess(this);
+    m_exportProc = proc;
+
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, outPath, format, mimeType](int exitCode, QProcess::ExitStatus status) {
+                if (m_exportProc == proc) {
+                    m_exportProc = nullptr;
+                }
+                proc->deleteLater();
+                m_exporting = false;
+                Q_EMIT domStateChanged();
+
+                if (status != QProcess::NormalExit || exitCode != 0 || !QFileInfo::exists(outPath)) {
+                    InlineMessageModel::instance()->push(
+                        InlineMessageModel::Error,
+                        i18n("Could not export %1.", format.toUpper()));
+                    return;
+                }
+
+                const QUrl fileUrl = QUrl::fromLocalFile(outPath);
+                Settings::setLastImageSaveAsLocation(fileUrl);
+
+                // Put file URI + native SVG/HTML MIME payload + path on clipboard so paste works everywhere
+                auto *mime = new QMimeData();
+                mime->setUrls({fileUrl});
+                mime->setText(outPath);
+                QFile f(outPath);
+                if (f.size() > 0 && f.size() <= 32 * 1024 * 1024 && f.open(QIODevice::ReadOnly)) {
+                    mime->setData(mimeType, f.readAll());
+                    f.close();
+                }
+                KSystemClipboard::instance()->setMimeData(mime, QClipboard::Clipboard);
+
+                // Open the exported file directly (skipping the file manager completely!)
+                QDesktopServices::openUrl(fileUrl);
+
+                InlineMessageModel::instance()->push(
+                    InlineMessageModel::Saved,
+                    i18n("Saved, copied & opened %1", QFileInfo(outPath).fileName()),
+                    fileUrl);
+            });
+
+    proc->start(bin, {u"export"_s, m_currentArchivePath, u"--format"_s, format, u"-o"_s, outPath});
 }
 
 void DomCaptureManager::saveAsWithFormat(const QString &format, const QString &mimeType)

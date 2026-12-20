@@ -63,17 +63,23 @@ EmptyPage {
              
             TtToolButton {
                 display: TtToolButton.TextBesideIcon
-                visible: !SpectacleCore.videoMode && DomCaptureManager.hasDom
+                visible: !SpectacleCore.videoMode && (DomCaptureManager.hasDom || DomCaptureManager.busy)
+                enabled: !DomCaptureManager.exporting
                 icon.name: "text-html"
-                text: i18n("HTML")
-                onClicked: DomCaptureManager.saveAsHtml()
+                text: DomCaptureManager.exporting ? i18n("…") : i18n("HTML")
+                QQC.ToolTip.text: i18n("Save, copy & open HTML")
+                QQC.ToolTip.visible: hovered
+                onClicked: DomCaptureManager.quickHtml()
             }
             TtToolButton {
                 display: TtToolButton.TextBesideIcon
-                visible: !SpectacleCore.videoMode && DomCaptureManager.hasDom
+                visible: !SpectacleCore.videoMode && (DomCaptureManager.hasDom || DomCaptureManager.busy)
+                enabled: !DomCaptureManager.exporting
                 icon.name: "image-svg+xml"
-                text: i18n("SVG")
-                onClicked: DomCaptureManager.saveAsSvg()
+                text: DomCaptureManager.exporting ? i18n("…") : i18n("SVG")
+                QQC.ToolTip.text: i18n("Save, copy & open SVG")
+                QQC.ToolTip.visible: hovered
+                onClicked: DomCaptureManager.quickSvg()
             }
             TtToolButton {
                 display: TtToolButton.TextBesideIcon
