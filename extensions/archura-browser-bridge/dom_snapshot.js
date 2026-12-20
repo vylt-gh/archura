@@ -23,10 +23,15 @@
   let chromePadTop = 0;
   let totalWidth = vw;
   let totalHeight = vh;
+  let contentWidth = vw;
+  let contentHeight = vh;
+  // When `window_relative` is true (capturing a window/region in physical window pixels), keep
+  // the outer canvas in native window pixels (`cropArg.width x cropArg.height`) and scale ONLY
+  // the webpage DOM by `pageScale = dpr`! That way per-tab browser zoom (e.g. 125% / 150%)
+  // renders the zoomed webpage at exact size without shrinking the browser chrome or canvas!
+  let pageScale = 1;
   if (cropArg && cropArg.width > 1 && cropArg.height > 1) {
     if (cropArg.window_relative) {
-      // Exact physical->CSS viewport mapping supporting fractional HiDPI (e.g. 1.5x) AND
-      // vertical tab sidebars (Helium/Zen/Arc) + top address bar!
       const winW = cropArg.window_width || (vw * dpr);
       const winH = cropArg.window_height || (vh * dpr);
       const leftChromePx = typeof cropArg.viewport_left === "number"
@@ -45,26 +50,29 @@
           outside_viewport: true,
           dom_html: "",
           viewport: {
-            width: Math.max(1, cropArg.width / dpr),
-            height: Math.max(1, cropArg.height / dpr),
+            width: Math.max(1, cropArg.width),
+            height: Math.max(1, cropArg.height),
             dpr: dpr,
           },
         };
       }
-      chromePadLeft = Math.max(0, -rawLeft);
-      chromePadTop = Math.max(0, -rawTop);
+      pageScale = dpr;
+      chromePadLeft = Math.max(0, leftChromePx - cropArg.x);
+      chromePadTop = Math.max(0, topChromePx - cropArg.y);
       const cx = Math.max(0, Math.min(vw - 1, rawLeft));
       const cy = Math.max(0, Math.min(vh - 1, rawTop));
       const cx2 = Math.max(cx + 1, Math.min(vw, rawRight));
       const cy2 = Math.max(cy + 1, Math.min(vh, rawBottom));
-      totalWidth = Math.max(1, cropArg.width / dpr);
-      totalHeight = Math.max(1, cropArg.height / dpr);
+      totalWidth = Math.max(1, cropArg.width);
+      totalHeight = Math.max(1, cropArg.height);
       crop = {
         x: cx,
         y: cy,
         width: cx2 - cx,
         height: cy2 - cy,
       };
+      contentWidth = crop.width * pageScale;
+      contentHeight = crop.height * pageScale;
     } else {
       const cx = Math.max(0, Math.min(vw - 1, cropArg.x));
       const cy = Math.max(0, Math.min(vh - 1, cropArg.y));
@@ -72,6 +80,8 @@
       const ch = Math.max(1, Math.min(vh - cy, cropArg.height));
       totalWidth = cw;
       totalHeight = ch;
+      contentWidth = cw;
+      contentHeight = ch;
       crop = { x: cx, y: cy, width: cw, height: ch };
     }
   }
@@ -298,9 +308,12 @@
       // or nested fixed elements cannot escape `.archura-clip` and pin themselves to `(0, 0)`!
       if (p === "position" && v === "fixed") v = "absolute";
       if (p === "text-decoration-color" && cs.textDecorationLine === "none") continue;
-      if (p === "background-image" && v.includes("url(")) {
-        const m = v.match(/url\(["']?(https?:\/\/[^"')]+)["']?\)/);
-        if (m && pendingImageUrls.size < MAX_PENDING_URLS) pendingImageUrls.add(m[1]);
+      if ((p === "background-image" || p === "mask-image" || p === "-webkit-mask-image") && v.includes("url(")) {
+        const urlRe = /url\(["']?(https?:\/\/[^"')]+)["']?\)/gi;
+        let um;
+        while ((um = urlRe.exec(v)) !== null) {
+          if (pendingImageUrls.size < MAX_PENDING_URLS) pendingImageUrls.add(um[1]);
+        }
       }
       out += p + ":" + v + ";";
     }
@@ -1046,6 +1059,37 @@
   vectorNodes.sort((a, b) => compareStackKeys(a._sk || [[0, 0, 0]], b._sk || [[0, 0, 0]]));
   for (const vn of vectorNodes) {
     delete vn._sk;
+    // Scale webpage vector coordinates & typography by `pageScale` when browser page zoom != 100%
+    if (Math.abs(pageScale - 1) > 0.005) {
+      if (vn.bounds) {
+        vn.bounds.x = (vn.bounds.x - chromePadLeft) * pageScale + chromePadLeft;
+        vn.bounds.y = (vn.bounds.y - chromePadTop) * pageScale + chromePadTop;
+        vn.bounds.width *= pageScale;
+        vn.bounds.height *= pageScale;
+      }
+      if (vn.clip_bounds) {
+        vn.clip_bounds.x = (vn.clip_bounds.x - chromePadLeft) * pageScale + chromePadLeft;
+        vn.clip_bounds.y = (vn.clip_bounds.y - chromePadTop) * pageScale + chromePadTop;
+        vn.clip_bounds.width *= pageScale;
+        vn.clip_bounds.height *= pageScale;
+      }
+      if (vn.clip_radii) {
+        vn.clip_radii = vn.clip_radii.map((r) => r * pageScale);
+      }
+      if (vn.style) {
+        if (vn.style.font_size) vn.style.font_size *= pageScale;
+        if (vn.style.border_width) vn.style.border_width *= pageScale;
+        if (vn.style.border_radius) vn.style.border_radius *= pageScale;
+        if (vn.style.border_radii) vn.style.border_radii = vn.style.border_radii.map((r) => r * pageScale);
+        if (vn.style.blur_px) vn.style.blur_px *= pageScale;
+        if (vn.style.stroke_gradient_width) vn.style.stroke_gradient_width *= pageScale;
+        if (vn.style.border_sides) {
+          for (const k of Object.keys(vn.style.border_sides)) {
+            vn.style.border_sides[k].width *= pageScale;
+          }
+        }
+      }
+    }
   }
   let fontFaceCss = Array.from(shadowFontCssSet).join("\n");
 
@@ -1127,6 +1171,9 @@
   const viewportHtml =
     '<div class="archura-viewport"><div class="archura-page">' + bodyHtml + '</div>' + fixedHtmlBlock + '</div>';
 
+  const zoomScaleCss = Math.abs(pageScale - 1) > 0.005
+    ? 'transform: scale(' + pageScale.toFixed(4) + '); transform-origin: 0 0; '
+    : '';
   const domHtml =
     '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8"/>\n' +
     '<meta name="viewport" content="width=device-width, initial-scale=1"/>\n' +
@@ -1140,9 +1187,9 @@
     'button, input, textarea, select { background: transparent; border: none; color: inherit; font: inherit; padding: 0; }\n' +
     (placeholderCssRules.length > 0 ? placeholderCssRules.join("\n") + "\n" : "") +
     '.archura-clip { position: relative; width: ' + totalWidth.toFixed(1) + 'px; height: ' + totalHeight.toFixed(1) + 'px; overflow: hidden; background: ' + pageBg + '; }\n' +
-    '.archura-viewport { position: absolute; left: ' + chromePadLeft.toFixed(1) + 'px; top: ' + chromePadTop.toFixed(1) + 'px; width: ' + crop.width.toFixed(1) + 'px; height: ' + crop.height.toFixed(1) + 'px; overflow: hidden; background: ' + pageBg + '; }\n' +
-    '.archura-page { position: absolute; left: ' + (-sx - crop.x).toFixed(1) + 'px; top: ' + (-sy - crop.y).toFixed(1) + 'px; width: ' + vw + 'px; }\n' +
-    '.archura-fixed { position: absolute; inset: 0; pointer-events: none; }\n' +
+    '.archura-viewport { position: absolute; left: ' + chromePadLeft.toFixed(1) + 'px; top: ' + chromePadTop.toFixed(1) + 'px; width: ' + contentWidth.toFixed(1) + 'px; height: ' + contentHeight.toFixed(1) + 'px; overflow: hidden; background: ' + pageBg + '; }\n' +
+    '.archura-page { position: absolute; left: ' + ((-sx - crop.x) * pageScale).toFixed(1) + 'px; top: ' + ((-sy - crop.y) * pageScale).toFixed(1) + 'px; width: ' + vw + 'px; ' + zoomScaleCss + '}\n' +
+    '.archura-fixed { position: absolute; left: 0; top: 0; width: ' + crop.width.toFixed(1) + 'px; height: ' + crop.height.toFixed(1) + 'px; pointer-events: none; ' + zoomScaleCss + '}\n' +
     '</style>\n</head>\n<body>\n' +
     '<div class="archura-clip"><!--__ARCHURA_CHROME_STRIPS__-->' + viewportHtml + '</div>\n' +
     '</body>\n</html>\n';
@@ -1155,8 +1202,8 @@
       height: totalHeight,
       chrome_pad_left: chromePadLeft,
       chrome_pad_top: chromePadTop,
-      content_width: crop.width,
-      content_height: crop.height,
+      content_width: contentWidth,
+      content_height: contentHeight,
       inner_width: vw,
       inner_height: vh,
       outer_width: window.outerWidth || vw,

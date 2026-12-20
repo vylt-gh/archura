@@ -717,6 +717,14 @@ fn append_chrome_strip(
                             format!("#{:02x}{:02x}{:02x}", path_col.r, path_col.g, path_col.b),
                         );
                     }
+                    let tab_bg_for_fade = if leaf.role == archura_core::Role::Tab {
+                        leaf.style.bg_color
+                    } else {
+                        None
+                    };
+                    let is_overflowing_tab = leaf.role == archura_core::Role::Tab
+                        && (txt.chars().count() as f32 * leaf.style.font_size * 0.56)
+                            > (leaf.bounds.width / sx.max(1.0) - 6.0);
                     leaf.bounds.x = strip_rect_css.x + leaf.bounds.x / sx;
                     leaf.bounds.y = strip_rect_css.y + leaf.bounds.y / sy;
                     leaf.bounds.width /= sx;
@@ -763,8 +771,13 @@ fn append_chrome_strip(
                     } else {
                         esc_html(&txt)
                     };
+                    let fade_css = if is_overflowing_tab {
+                        "mask-image:linear-gradient(90deg,#000 calc(100% - 22px),transparent 100%);-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 22px),transparent 100%);"
+                    } else {
+                        ""
+                    };
                     chrome_html.push_str(&format!(
-                        "<span style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam};font-size:{:.1}px;font-weight:{};line-height:{:.1}px;white-space:nowrap;overflow:hidden;\">{inner_html}</span>",
+                        "<span style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam};font-size:{:.1}px;font-weight:{};line-height:{:.1}px;white-space:nowrap;overflow:hidden;{fade_css}\">{inner_html}</span>",
                         leaf.bounds.x - strip_rect_css.x,
                         leaf.bounds.y - strip_rect_css.y,
                         leaf.bounds.width,
@@ -773,7 +786,35 @@ fn append_chrome_strip(
                         leaf.style.font_weight,
                         leaf.bounds.height
                     ));
+                    let fade_rect = if is_overflowing_tab {
+                        let bg_c = tab_bg_for_fade.unwrap_or(archura_core::Color::rgb(30, 32, 32));
+                        let fw = 22.0f32.min(leaf.bounds.width * 0.4);
+                        let mut fnode = archura_core::UiNode::new(
+                            format!("{}-fade", leaf.id),
+                            archura_core::Role::Panel,
+                            Rect::new(
+                                leaf.bounds.right() - fw,
+                                leaf.bounds.y,
+                                fw + 1.0,
+                                leaf.bounds.height,
+                            ),
+                        );
+                        fnode.raw_attrs.insert(
+                            "bg_gradient".into(),
+                            format!(
+                                "linear-gradient(90deg, rgba({},{},{},0) 0%, rgba({},{},{},1) 100%)",
+                                bg_c.r, bg_c.g, bg_c.b, bg_c.r, bg_c.g, bg_c.b
+                            ),
+                        );
+                        fnode.raw_attrs.insert("chrome_layer".into(), "1".into());
+                        Some(fnode)
+                    } else {
+                        None
+                    };
                     res.root.children.push(leaf);
+                    if let Some(fn_node) = fade_rect {
+                        res.root.children.push(fn_node);
+                    }
                 }
                 chrome_html.push_str("</div>");
                 return;
@@ -892,7 +933,9 @@ fn collect_a11y_chrome_leaves(
                 leaf.style.font_size = 13.0;
                 leaf.raw_attrs.insert("erase_full_text_span".into(), "1".into());
             } else if node.role == archura_core::Role::Input {
-                leaf.style.font_size = 13.7;
+                // Use 14.1 (avoids hybrid.rs's 14.0 default-size sentinel!) so Adwaita Sans matches
+                // Chromium's omnibox glyph width 1:1 across long URLs.
+                leaf.style.font_size = 14.1;
                 // Do NOT shift leaf.bounds.x inward (AT-SPI2's entry rect starts flush at the first
                 // glyph, e.g. x=961 for Helium's omnibox); erase the full span so zero ghosting remains!
                 leaf.raw_attrs.insert("erase_full_text_span".into(), "1".into());

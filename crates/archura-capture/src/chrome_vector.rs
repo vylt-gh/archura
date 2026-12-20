@@ -409,33 +409,47 @@ enum ChromiumIconKind {
 
 fn classify_chromium_icon(label: &str) -> Option<ChromiumIconKind> {
     let l = label.trim().to_ascii_lowercase();
-    if l == "collapse tabs" || l == "expand tabs" || l == "toggle sidebar" || l == "side panel" {
+    if l == "collapse tabs"
+        || l == "expand tabs"
+        || l == "toggle sidebar"
+        || l == "sidebars"
+        || l == "side panel"
+    {
         Some(ChromiumIconKind::CollapseTabs)
-    } else if l == "back" || l.starts_with("click to go back") {
+    } else if l == "back" || l.starts_with("click to go back") || l == "go back one page" {
         Some(ChromiumIconKind::Back)
-    } else if l == "forward" || l.starts_with("click to go forward") {
+    } else if l == "forward" || l.starts_with("click to go forward") || l == "go forward one page" {
         Some(ChromiumIconKind::Forward)
-    } else if l == "reload" || l == "reload this page" {
+    } else if l == "reload" || l == "reload this page" || l == "reload current page" {
         Some(ChromiumIconKind::Reload)
     } else if l == "view site information" {
         Some(ChromiumIconKind::SiteInfoTune)
     } else if l.starts_with("install ") {
         Some(ChromiumIconKind::InstallDesktop)
-    } else if l == "bookmark this tab" || l == "edit bookmark for this tab" {
+    } else if l == "bookmark this tab"
+        || l == "edit bookmark for this tab"
+        || l == "bookmark this page"
+    {
         Some(ChromiumIconKind::BookmarkStar)
     } else if l == "extensions" {
         Some(ChromiumIconKind::ExtensionsPuzzle)
     } else if l.starts_with("control your music") {
         Some(ChromiumIconKind::MediaControl)
-    } else if l == "helium" || l == "chrome" || l == "chromium" || l == "brave" || l == "customize and control" {
+    } else if l == "helium"
+        || l == "chrome"
+        || l == "chromium"
+        || l == "brave"
+        || l == "customize and control"
+        || l == "open application menu"
+    {
         Some(ChromiumIconKind::MenuDots)
     } else if l == "minimize" {
         Some(ChromiumIconKind::Minimize)
-    } else if l == "restore" {
+    } else if l == "restore" || l == "unmaximize" {
         Some(ChromiumIconKind::Restore)
     } else if l == "close" {
         Some(ChromiumIconKind::Close)
-    } else if l == "new tab icon" {
+    } else if l == "new tab icon" || l == "open a new tab" {
         Some(ChromiumIconKind::NewTabPlus)
     } else {
         None
