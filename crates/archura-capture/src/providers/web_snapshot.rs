@@ -218,7 +218,7 @@ pub fn build_eval_expression(crop: Option<Rect>) -> String {
         None => "null".to_string(),
     };
     format!(
-        "(() => {{ globalThis.__ARCHURA_CROP__ = {crop_js}; globalThis.__ARCHURA_CDP__ = true; const res = {}; return JSON.stringify(res); }})()",
+        "(async () => {{ globalThis.__ARCHURA_CROP__ = {crop_js}; globalThis.__ARCHURA_CDP__ = true; const res = await {}; return JSON.stringify(res); }})()",
         super::DOM_SNAPSHOT_JS
     )
 }

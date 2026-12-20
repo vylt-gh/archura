@@ -463,4 +463,100 @@ mod tests {
         let chunked = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_chunked(chunked), "hello world");
     }
+
+    #[test]
+    fn mock_cdp_resolves_platform_fonts_via_css_domain() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            while let Ok(msg) = ws.read() {
+                let Message::Text(txt) = msg else { continue };
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let reply = match method {
+                    "Runtime.evaluate" => {
+                        let expr = req["params"]["expression"].as_str().unwrap_or("");
+                        if expr.contains("removeAttribute") {
+                            serde_json::json!({ "id": id, "result": {} })
+                        } else {
+                            let snap = serde_json::json!({
+                                "url": "https://assistant.kagi.com/",
+                                "title": "Kagi",
+                                "viewport": { "width": 800.0, "height": 600.0, "dpr": 1.0 },
+                                "page_bg": "#111116",
+                                "dom_html": "<!DOCTYPE html><html><body><p data-archura-id=\"n-1\">Hi</p></body></html>",
+                                "vector_nodes": [{
+                                    "id": "n-1",
+                                    "dom_id": "n-1",
+                                    "role": "text",
+                                    "tag": "p",
+                                    "text": "Hi",
+                                    "bounds": { "x": 10.0, "y": 10.0, "width": 50.0, "height": 20.0 },
+                                    "style": { "font_family": "Lufga, -apple-system, sans-serif", "font_size": 16.0, "font_weight": 500 }
+                                }],
+                                "assets": {}
+                            });
+                            serde_json::json!({
+                                "id": id,
+                                "result": { "result": { "value": snap.to_string() } }
+                            })
+                        }
+                    }
+                    "DOM.getDocument" => {
+                        serde_json::json!({ "id": id, "result": { "root": { "nodeId": 1 } } })
+                    }
+                    "DOM.querySelector" => {
+                        serde_json::json!({ "id": id, "result": { "nodeId": 42 } })
+                    }
+                    "CSS.getPlatformFontsForNode" => {
+                        serde_json::json!({
+                            "id": id,
+                            "result": {
+                                "fonts": [
+                                    { "familyName": "Noto Sans", "glyphCount": 2.0 },
+                                    { "familyName": "Lufga", "glyphCount": 34.0 }
+                                ]
+                            }
+                        })
+                    }
+                    _ => serde_json::json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(reply.to_string().into()));
+                if method == "Runtime.evaluate"
+                    && req["params"]["expression"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("removeAttribute")
+                {
+                    break;
+                }
+            }
+        });
+
+        let ws_url = format!("ws://{addr}/devtools/page/1");
+        let (snap, platform_fonts) = eval_snapshot_via_cdp(&ws_url, None).unwrap();
+        let _ = server.join();
+
+        assert_eq!(
+            platform_fonts.get("Lufga, -apple-system, sans-serif").map(String::as_str),
+            Some("Lufga")
+        );
+
+        let mut res = snapshot_to_result(
+            snap,
+            DomSource::Cdp {
+                app: "helium".into(),
+                url: None,
+            },
+        );
+        apply_cdp_platform_fonts(&mut res.root, &platform_fonts);
+        assert_eq!(res.root.children[0].style.font_family.as_deref(), Some("Lufga"));
+        assert_eq!(res.root.children[0].style.provenance, StyleProvenance::CdpPlatformFont);
+    }
 }

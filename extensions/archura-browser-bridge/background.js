@@ -71,14 +71,31 @@ function sendReply(reqId, payload) {
   }
 }
 
-async function fetchAsDataUri(url, timeoutMs = 4500) {
+function normalizeAssetMime(url, rawMime) {
+  const cleanMime = (rawMime || "").split(";")[0].trim().toLowerCase();
+  if (cleanMime && cleanMime !== "application/octet-stream" && cleanMime !== "binary/octet-stream" && cleanMime !== "text/plain") {
+    return cleanMime;
+  }
+  const path = url.split(/[?#]/)[0].toLowerCase();
+  if (path.endsWith(".woff2")) return "font/woff2";
+  if (path.endsWith(".woff")) return "font/woff";
+  if (path.endsWith(".otf")) return "font/otf";
+  if (path.endsWith(".ttf")) return "font/ttf";
+  if (path.endsWith(".png")) return "image/png";
+  if (path.endsWith(".jpg") || path.endsWith(".jpeg")) return "image/jpeg";
+  if (path.endsWith(".webp")) return "image/webp";
+  if (path.endsWith(".svg")) return "image/svg+xml";
+  return cleanMime || "application/octet-stream";
+}
+
+async function fetchAsDataUri(url, timeoutMs = 6000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, { signal: ctrl.signal });
+    const resp = await fetch(url, { credentials: "include", signal: ctrl.signal });
     if (!resp.ok) return null;
     const blob = await resp.blob();
-    if (blob.size > 12_000_000) return null;
+    if (blob.size === 0 || blob.size > 15_000_000) return null;
     const buf = await blob.arrayBuffer();
     const bytes = new Uint8Array(buf);
     let bin = "";
@@ -86,7 +103,7 @@ async function fetchAsDataUri(url, timeoutMs = 4500) {
     for (let i = 0; i < bytes.length; i += step) {
       bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
     }
-    const mime = blob.type || "application/octet-stream";
+    const mime = normalizeAssetMime(url, blob.type);
     return { dataUri: `data:${mime};base64,${btoa(bin)}`, base64: btoa(bin), mime, blob };
   } catch (_) {
     return null;

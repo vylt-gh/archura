@@ -8,7 +8,7 @@
 //  - Splits wrapped multi-line text nodes into exact per-line client rects
 //  - Preserves SVG viewBox + resolved fill/color for Inkscape-accurate vector icons
 //  - Applies browser top-chrome offset when region-cropping from screen/window coordinates
-(function (cropArg) {
+(async function (cropArg) {
   const MAX_VECTOR_NODES = 25000;
   const MAX_ASSETS = 512;
   const MAX_HTML_NODES = 40000;
@@ -596,6 +596,16 @@
     if (tag === "BR") return "<br/>";
     if (tag === "HR") return "<hr" + attrs + "/>";
 
+    if (tag === "SLOT" && typeof el.assignedNodes === "function") {
+      const assigned = el.assignedNodes({ flatten: true });
+      let slotInner = "";
+      const list = assigned.length > 0 ? assigned : Array.from(el.childNodes);
+      for (const ch of list) {
+        slotInner += walkHtmlAndVector(ch, parentCs, isHidden, false);
+      }
+      return slotInner;
+    }
+
     let inner = serializePseudo(el, cs, "::before");
     if (tag === "TEXTAREA") {
       inner += escapeHtml(el.value || "");
@@ -648,6 +658,69 @@
       }
     }
   } catch (_) {}
+
+  function inferFontMime(url, headerMime) {
+    const h = (headerMime || "").split(";")[0].trim().toLowerCase();
+    if (h && h !== "application/octet-stream" && h !== "binary/octet-stream" && h !== "text/plain") {
+      return h;
+    }
+    const clean = url.split(/[?#]/)[0].toLowerCase();
+    if (clean.endsWith(".woff2")) return "font/woff2";
+    if (clean.endsWith(".woff")) return "font/woff";
+    if (clean.endsWith(".otf")) return "font/otf";
+    if (clean.endsWith(".ttf")) return "font/ttf";
+    return "font/woff2";
+  }
+
+  async function inlineFontUrlsInPage(cssText) {
+    const urls = new Set();
+    const re = /url\((["']?)(https?:\/\/[^)"']+)\1\)/gi;
+    let m;
+    while ((m = re.exec(cssText)) !== null) {
+      urls.add(m[2]);
+    }
+    if (urls.size === 0) return cssText;
+
+    let out = cssText;
+    const fetched = await Promise.all(
+      Array.from(urls).map(async (u) => {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 5000);
+          try {
+            const resp = await fetch(u, { credentials: "include", signal: ctrl.signal });
+            if (!resp.ok) return [u, null];
+            const blob = await resp.blob();
+            if (blob.size === 0 || blob.size > 15_000_000) return [u, null];
+            const buf = await blob.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            let bin = "";
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+              bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+            }
+            const mime = inferFontMime(u, blob.type);
+            return [u, `data:${mime};base64,${btoa(bin)}`];
+          } finally {
+            clearTimeout(timer);
+          }
+        } catch (_) {
+          // Cross-origin blocked in page context — background.js or Rust exporter will inline it
+          return [u, null];
+        }
+      })
+    );
+    for (const [u, dataUri] of fetched) {
+      if (dataUri) {
+        out = out.split(u).join(dataUri);
+      }
+    }
+    return out;
+  }
+
+  // Inline every accessible same-origin / CORS-allowed @font-face binary right here (hits browser cache!)
+  if (fontFaceCss.trim()) {
+    fontFaceCss = await inlineFontUrlsInPage(fontFaceCss);
+  }
 
   const htmlCs = getComputedStyle(document.documentElement);
   const bodyCs = document.body ? getComputedStyle(document.body) : htmlCs;

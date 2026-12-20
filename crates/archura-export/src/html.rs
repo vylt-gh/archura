@@ -18,6 +18,18 @@ pub fn render_html(doc: &ArchuraDoc) -> String {
             .filter_map(|(_, dom_id)| dom_id)
             .collect();
         let mut out = apply_redactions_to_html(raw_html, &redacted_ids);
+        // Inline any remaining remote http(s):// font URLs inside <style> blocks of raw HTML
+        if let (Some(st_start), Some(st_end)) = (out.find("<style>"), out.find("</style>"))
+            && st_start < st_end
+        {
+            let style_body = &out[st_start + "<style>".len()..st_end];
+            if style_body.contains("@font-face")
+                && (style_body.contains("http://") || style_body.contains("https://"))
+            {
+                let inlined = font_embed::inline_remaining_remote_font_urls(style_body);
+                out.replace_range(st_start + "<style>".len()..st_end, &inlined);
+            }
+        }
         // Inject any locally resolved @font-face rules (e.g. JetBrainsMono Nerd Font for terminal HTML!)
         if !embedded_font_css.trim().is_empty()
             && !out.contains("data:font/")

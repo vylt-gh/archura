@@ -196,4 +196,95 @@ mod tests {
         let pdf = export_to_bytes(&doc, ExportFormat::Pdf, &opts).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
     }
+
+    #[test]
+    fn svg_resvg_pixel_diff_regression_against_preview() {
+        use image::{Rgba, RgbaImage};
+
+        let w = 400u32;
+        let h = 240u32;
+        let bg = Color::rgb(20, 21, 27);
+        let card = Color::rgb(36, 40, 54);
+        let accent = Color::rgb(255, 0, 79);
+        let redact = Color::rgb(13, 13, 17);
+
+        // Ground-truth pixel reference image
+        let mut expected = RgbaImage::from_pixel(w, h, Rgba([bg.r, bg.g, bg.b, 255]));
+        for y in 40..140 {
+            for x in 40..260 {
+                expected.put_pixel(x, y, Rgba([card.r, card.g, card.b, 255]));
+            }
+        }
+        for y in 50..110 {
+            for x in 300..360 {
+                expected.put_pixel(x, y, Rgba([accent.r, accent.g, accent.b, 255]));
+            }
+        }
+        for y in 170..200 {
+            for x in 40..160 {
+                expected.put_pixel(x, y, Rgba([redact.r, redact.g, redact.b, 255]));
+            }
+        }
+
+        let manifest = CaptureManifest {
+            format_version: FORMAT_VERSION.into(),
+            captured_at: Utc::now(),
+            os: "linux".into(),
+            backend: "test".into(),
+            dom_source: DomSource::BrowserBridge {
+                browser: "test".into(),
+                url: None,
+            },
+            app_name: "test".into(),
+            window_title: "Pixel Diff Harness".into(),
+            original_width: w as f32,
+            original_height: h as f32,
+            scale_factor: 1.0,
+            capture_mode: CaptureMode::ActiveWindow,
+            crop_rect: None,
+            notes: vec![],
+        };
+
+        let mut root = UiNode::new("root", Role::Window, Rect::new(0.0, 0.0, w as f32, h as f32));
+        root.style.bg_color = Some(bg);
+
+        let mut card_node = UiNode::new("card", Role::Panel, Rect::new(40.0, 40.0, 220.0, 100.0));
+        card_node.style.bg_color = Some(card);
+
+        let mut svg_node = UiNode::new("icon", Role::Svg, Rect::new(300.0, 50.0, 60.0, 60.0));
+        svg_node.inline_svg = Some(
+            r##"<svg viewBox="0 0 60 60" fill="#ff004f"><rect x="0" y="0" width="60" height="60"/></svg>"##
+                .into(),
+        );
+
+        let mut red_node = UiNode::new("secret", Role::Text, Rect::new(40.0, 170.0, 120.0, 30.0));
+        red_node.text = Some("DO-NOT-LEAK".into());
+        red_node.states.redacted = true;
+
+        root.children.push(card_node);
+        root.children.push(svg_node);
+        root.children.push(red_node);
+
+        let doc = ArchuraDoc::new(manifest, root);
+        let svg_str = svg::render_svg(&doc);
+        let rendered_png = raster_pdf::svg_to_png(&svg_str, 1.0).expect("resvg rasterize");
+        let rendered = image::load_from_memory(&rendered_png)
+            .expect("decode rendered png")
+            .to_rgba8();
+
+        assert_eq!(rendered.dimensions(), expected.dimensions());
+
+        let mut total_abs_diff = 0u64;
+        for (p_exp, p_ren) in expected.pixels().zip(rendered.pixels()) {
+            total_abs_diff += (p_exp.0[0] as i32 - p_ren.0[0] as i32).unsigned_abs() as u64;
+            total_abs_diff += (p_exp.0[1] as i32 - p_ren.0[1] as i32).unsigned_abs() as u64;
+            total_abs_diff += (p_exp.0[2] as i32 - p_ren.0[2] as i32).unsigned_abs() as u64;
+        }
+        let mae = total_abs_diff as f64 / (w as f64 * h as f64 * 3.0);
+        // Allow only the 1px #FF004F border around the redacted box (MAE << 2.0 / 255)
+        assert!(mae < 2.0, "SVG->resvg pixel-diff MAE too high: {mae:.3}");
+        assert_eq!(rendered.get_pixel(150, 90).0, [card.r, card.g, card.b, 255]);
+        assert_eq!(rendered.get_pixel(330, 80).0, [accent.r, accent.g, accent.b, 255]);
+        assert_eq!(rendered.get_pixel(100, 185).0, [redact.r, redact.g, redact.b, 255]);
+    }
 }

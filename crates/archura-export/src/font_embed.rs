@@ -29,10 +29,12 @@ pub fn build_embedded_font_css(doc: &ArchuraDoc) -> String {
     if let Some(ref web_css) = doc.font_face_css
         && !web_css.trim().is_empty()
     {
-        css.push_str(web_css.trim());
+        // Safety net: inline any remaining remote http(s):// font URLs that weren't already
+        // inlined in browser context (e.g. older archive, CDP, or cross-origin failure)
+        let inlined_web_css = inline_remaining_remote_font_urls(web_css.trim());
+        css.push_str(&inlined_web_css);
         css.push('\n');
-        // Track family names already declared by web @font-face rules
-        for fam in extract_declared_families(web_css) {
+        for fam in extract_declared_families(&inlined_web_css) {
             declared_lower.insert(fam.to_ascii_lowercase());
         }
     }
@@ -57,6 +59,108 @@ pub fn build_embedded_font_css(doc: &ArchuraDoc) -> String {
     }
 
     css
+}
+
+/// Fetches any remaining remote `http(s)://` font URLs inside `@font-face` CSS rules and replaces
+/// them with real base64 `data:font/...;base64,...` URIs (parallelized & cached in-process).
+pub fn inline_remaining_remote_font_urls(css: &str) -> String {
+    let urls = extract_remote_font_urls(css);
+    if urls.is_empty() {
+        return css.to_string();
+    }
+
+    let fetched: Vec<(String, Option<String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = urls
+            .into_iter()
+            .map(|u| {
+                scope.spawn(move || {
+                    let data_uri = fetch_remote_font_cached(&u);
+                    (u, data_uri)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    let mut out = css.to_string();
+    for (url, maybe_uri) in fetched {
+        if let Some(data_uri) = maybe_uri {
+            out = out.replace(&url, &data_uri);
+        }
+    }
+    out
+}
+
+fn remote_font_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fetch_remote_font_cached(url: &str) -> Option<String> {
+    if let Ok(guard) = remote_font_cache().lock()
+        && let Some(val) = guard.get(url)
+    {
+        return val.clone();
+    }
+    let loaded = fetch_remote_font_uncached(url);
+    if let Ok(mut guard) = remote_font_cache().lock() {
+        guard.insert(url.to_string(), loaded.clone());
+    }
+    loaded
+}
+
+fn fetch_remote_font_uncached(url: &str) -> Option<String> {
+    let out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "8", url])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > 15_000_000 {
+        return None;
+    }
+    let mime = infer_font_mime_from_url(url);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&out.stdout);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+pub fn infer_font_mime_from_url(url: &str) -> &'static str {
+    let clean = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    if clean.ends_with(".woff2") {
+        "font/woff2"
+    } else if clean.ends_with(".woff") {
+        "font/woff"
+    } else if clean.ends_with(".otf") {
+        "font/otf"
+    } else if clean.ends_with(".ttf") || clean.ends_with(".ttc") {
+        "font/ttf"
+    } else {
+        "font/woff2"
+    }
+}
+
+pub fn extract_remote_font_urls(css: &str) -> BTreeSet<String> {
+    let mut urls = BTreeSet::new();
+    let lower = css.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("url(") {
+        let start = pos + rel + 4;
+        let rest = &css[start..];
+        if let Some(close) = rest.find(')') {
+            let candidate = rest[..close]
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim();
+            if candidate.starts_with("http://") || candidate.starts_with("https://") {
+                urls.insert(candidate.to_string());
+            }
+            pos = start + close + 1;
+        } else {
+            break;
+        }
+    }
+    urls
 }
 
 /// Measures the exact OpenType baseline ratio `ascender / (ascender - descender)` for `family`
@@ -223,5 +327,30 @@ fn resolve_font_path(family: &str, weight: u16, italic: bool) -> Option<PathBuf>
     {
         let _ = (family, weight, italic);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_remote_font_urls_and_infers_mimes() {
+        let css = r#"
+            @font-face { font-family: Lufga; src: url("https://assistant.kagi.com/fonts/lufga/LufgaRegular.ttf") format("truetype"); }
+            @font-face { font-family: Geist; src: url('https://assistant.kagi.com/fonts/geist/Geist%5Bwght%5D.woff2?v=1') format('woff2'); }
+            @font-face { font-family: Inline; src: url('data:font/woff2;base64,AAAA') format('woff2'); }
+        "#;
+        let urls = extract_remote_font_urls(css);
+        assert_eq!(urls.len(), 2);
+        assert_eq!(
+            infer_font_mime_from_url("https://assistant.kagi.com/fonts/lufga/LufgaRegular.ttf"),
+            "font/ttf"
+        );
+        assert_eq!(
+            infer_font_mime_from_url("https://assistant.kagi.com/fonts/geist/Geist%5Bwght%5D.woff2?v=1"),
+            "font/woff2"
+        );
+        assert_eq!(infer_font_mime_from_url("https://cdn.example/a.otf#frag"), "font/otf");
     }
 }
