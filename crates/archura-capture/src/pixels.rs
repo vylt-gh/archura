@@ -53,18 +53,31 @@ pub fn capture_active_window_pixels() -> Result<RgbaImage> {
 
 /// Captures pixels for a specific target window (matching active window or cropping desktop fallback).
 pub fn capture_window_pixels(target: &WindowTarget) -> Result<RgbaImage> {
-    // 1. Try direct xcap match by PID or title
+    // 1. Try direct xcap match: exact PID first, then non-Archura title substring
     if let Ok(windows) = xcap::Window::all() {
         let needle_title = target.title.to_lowercase();
-        if let Some(found) = windows.into_iter().find(|w| {
-            let pid_match = target.pid.is_some() && w.pid().ok() == target.pid;
-            let title_match = !needle_title.is_empty()
-                && w.title()
+        let pid_hit = if target.pid.is_some() {
+            windows.iter().position(|w| w.pid().ok() == target.pid)
+        } else {
+            None
+        };
+        let title_hit = pid_hit.or_else(|| {
+            if needle_title.is_empty() {
+                return None;
+            }
+            windows.iter().position(|w| {
+                !w.app_name()
                     .unwrap_or_default()
                     .to_lowercase()
-                    .contains(&needle_title);
-            pid_match || title_match
-        }) && let Ok(img) = found.capture_image()
+                    .contains("archura")
+                    && w.title()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains(&needle_title)
+            })
+        });
+        if let Some(idx) = title_hit
+            && let Ok(img) = windows[idx].capture_image()
         {
             return Ok(img);
         }

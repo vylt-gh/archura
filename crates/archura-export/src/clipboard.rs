@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use anyhow::Context;
 use anyhow::{Result, bail};
 use std::io::Write;
 use std::process::{Command, Stdio};

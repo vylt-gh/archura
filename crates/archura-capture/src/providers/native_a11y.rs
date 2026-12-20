@@ -146,6 +146,8 @@ pub mod linux_atspi {
             let apps = desktop.get_children().await.ok()?;
             let cls_lower = target.app_class.trim().to_lowercase();
             let cls_short = cls_lower.rsplit('.').next().unwrap_or(&cls_lower);
+            let title_lower = target.title.trim().to_lowercase();
+            let mut fallback: Option<Rect> = None;
             for app_ref in apps {
                 let Ok(app) = app_ref.as_accessible_proxy(&conn).await else {
                     continue;
@@ -160,11 +162,22 @@ pub mod linux_atspi {
                     if let Ok(win) = win_ref.as_accessible_proxy(&conn).await
                         && let Some(r) = find_document_web_extents(&conn, &win, 0).await
                     {
-                        return Some(r);
+                        let wt = win.name().await.unwrap_or_default().trim().to_lowercase();
+                        if !title_lower.is_empty()
+                            && !wt.is_empty()
+                            && (wt == title_lower
+                                || wt.contains(&title_lower)
+                                || title_lower.contains(&wt))
+                        {
+                            return Some(r);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(r);
+                        }
                     }
                 }
             }
-            None
+            fallback
         })
     }
 
@@ -406,18 +419,24 @@ pub mod linux_atspi {
             style.font_family = Some(fam.trim().to_string());
             any = true;
         }
-        if let Some(sz) = attrs.get("size")
-            && let Ok(val) = sz
-                .trim()
+        if let Some(sz) = attrs.get("size") {
+            let sz_trim = sz.trim();
+            if let Ok(val) = sz_trim
                 .trim_end_matches("pt")
                 .trim_end_matches("px")
+                .trim()
                 .parse::<f32>()
-            && val > 4.0
-            && val < 96.0
-        {
-            let px = if sz.ends_with("px") { val } else { val * 1.333 };
-            style.font_size = px.clamp(9.0, 48.0);
-            any = true;
+                && val > 4.0
+                && val < 96.0
+            {
+                let px = if sz_trim.ends_with("px") {
+                    val
+                } else {
+                    val * 1.333
+                };
+                style.font_size = px.clamp(9.0, 48.0);
+                any = true;
+            }
         }
         if let Some(w) = attrs.get("weight")
             && let Ok(weight) = w.trim().parse::<u16>()
@@ -605,21 +624,28 @@ pub mod linux_atspi {
     }
 
     fn apply_dom_tag(tag: &str, node: &mut UiNode) {
+        let has_native_style = node.style.provenance == StyleProvenance::NativeAccessibility;
         match tag.to_lowercase().as_str() {
             "h1" => {
                 node.role = Role::Heading;
-                node.style.font_size = 24.0;
-                node.style.font_weight = 700;
+                if !has_native_style {
+                    node.style.font_size = 24.0;
+                    node.style.font_weight = 700;
+                }
             }
             "h2" => {
                 node.role = Role::Heading;
-                node.style.font_size = 20.0;
-                node.style.font_weight = 700;
+                if !has_native_style {
+                    node.style.font_size = 20.0;
+                    node.style.font_weight = 700;
+                }
             }
             "h3" | "h4" => {
                 node.role = Role::Heading;
-                node.style.font_size = 16.5;
-                node.style.font_weight = 600;
+                if !has_native_style {
+                    node.style.font_size = 16.5;
+                    node.style.font_weight = 600;
+                }
             }
             "a" => node.role = Role::Link,
             "button" => node.role = Role::Button,

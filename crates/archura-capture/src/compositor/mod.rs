@@ -64,6 +64,10 @@ impl WindowTarget {
 
     pub fn is_terminal(&self) -> bool {
         let cls = self.app_class.to_lowercase();
+        let exact = ["st", "st-256color", "rio", "org.raphamorim.rio"];
+        if exact.iter().any(|t| cls == *t) {
+            return true;
+        }
         [
             "kitty",
             "alacritty",
@@ -77,8 +81,6 @@ impl WindowTarget {
             "xfce4-terminal",
             "xterm",
             "urxvt",
-            "rio",
-            "st",
         ]
         .iter()
         .any(|t| cls.contains(t))
@@ -173,4 +175,33 @@ fn fallback_xcap_windows() -> Vec<WindowTarget> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(app_class: &str) -> WindowTarget {
+        WindowTarget {
+            pid: Some(1),
+            app_class: app_class.into(),
+            title: String::new(),
+            frame_rect: Rect::new(0.0, 0.0, 800.0, 600.0),
+            client_rect: Rect::new(0.0, 0.0, 800.0, 600.0),
+            active: false,
+            z_index: 0,
+        }
+    }
+
+    #[test]
+    fn is_terminal_avoids_substring_false_positives() {
+        assert!(mk("kitty").is_terminal());
+        assert!(mk("st").is_terminal());
+        assert!(mk("st-256color").is_terminal());
+        assert!(mk("rio").is_terminal());
+        assert!(!mk("steam").is_terminal());
+        assert!(!mk("systemsettings").is_terminal());
+        assert!(!mk("obs-studio").is_terminal());
+        assert!(!mk("rustrover").is_terminal());
+    }
 }

@@ -222,6 +222,13 @@ callDBus({unique_name:?}, {obj_path:?}, "org.archura.KWinStackReply", "Report", 
 }
 
 fn query_hyprland() -> Vec<WindowTarget> {
+    let active_ws_id = Command::new("hyprctl")
+        .args(["activeworkspace", "-j"])
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v.get("id").and_then(|i| i.as_i64()));
+
     let active_addr = Command::new("hyprctl")
         .args(["activewindow", "-j"])
         .output()
@@ -241,6 +248,12 @@ fn query_hyprland() -> Vec<WindowTarget> {
         .enumerate()
         .filter_map(|(idx, c)| {
             if c.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return None;
+            }
+            if let Some(ws_id) = active_ws_id
+                && let Some(c_ws) = c.pointer("/workspace/id").and_then(|v| v.as_i64())
+                && c_ws != ws_id
+            {
                 return None;
             }
             let at = c.get("at")?.as_array()?;
@@ -287,6 +300,9 @@ fn query_sway() -> Vec<WindowTarget> {
 }
 
 fn walk_sway_tree(node: &serde_json::Value, out: &mut Vec<WindowTarget>) {
+    if node.get("name").and_then(|v| v.as_str()) == Some("__i3_scratch") {
+        return;
+    }
     if let Some(pid) = node.get("pid").and_then(|v| v.as_u64())
         && let Some(r) = node.get("rect")
     {

@@ -68,10 +68,49 @@ fn capture_kate_document(pid: u32, cls: &str) -> Option<String> {
         return None;
     }
     let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let local = url.strip_prefix("file://")?;
-    let content = std::fs::read_to_string(local).ok()?;
+    let local_raw = url.strip_prefix("file://")?;
+    let local = percent_decode(local_raw);
+    let content = std::fs::read_to_string(&local).ok()?;
     if content.trim().is_empty() {
         return None;
     }
     Some(content)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decodes_spaces_and_utf8() {
+        assert_eq!(percent_decode("/home/efe/My%20File%20%E2%9C%93.txt"), "/home/efe/My File ✓.txt");
+    }
 }

@@ -354,6 +354,11 @@ fn capture_konsole(pid: u32) -> Option<String> {
     let hist = Command::new("qdbus6")
         .args([&dest, &path, "org.kde.konsole.Session.getAllDisplayedText"])
         .output()
+        .or_else(|_| {
+            Command::new("qdbus")
+                .args([&dest, &path, "org.kde.konsole.Session.getAllDisplayedText"])
+                .output()
+        })
         .ok()?;
     if hist.status.success() {
         let txt = String::from_utf8_lossy(&hist.stdout).to_string();
@@ -395,7 +400,11 @@ fn capture_zellij_for_pid(root_pid: u32) -> Option<String> {
     }
 
     let sess = session_name?;
-    let tmp = std::env::temp_dir().join(format!("archura-zellij-{}.txt", std::process::id()));
+    let seq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("archura-zellij-{}-{seq}.txt", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let status = Command::new("zellij")
         .args(["--session", &sess, "action", "dump-screen"])

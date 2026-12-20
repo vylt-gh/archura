@@ -4,6 +4,7 @@ use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncode
 use image::{ColorType, ImageEncoder, RgbaImage, imageops::FilterType};
 use std::io::Cursor;
 use std::process::Command;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpscaleEngine {
@@ -23,12 +24,17 @@ pub struct UpscaleReport {
     pub new_height: u32,
 }
 
-/// Checks whether `realesrgan-ncnn-vulkan` is available on PATH.
+/// Checks whether `realesrgan-ncnn-vulkan` is available on PATH (cached once per process).
 pub fn has_realesrgan_vulkan() -> bool {
-    Command::new("realesrgan-ncnn-vulkan")
-        .arg("-h")
-        .output()
-        .is_ok()
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("realesrgan-ncnn-vulkan")
+            .arg("-h")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+    })
 }
 
 /// Upscales pixel assets inside an `ArchuraDoc` in-place (2x or 4x) and returns a summary.
@@ -44,17 +50,22 @@ pub fn upscale_document_pixels(
     let mut last_h = doc.manifest.original_height.round().max(1.0) as u32;
     let mut engine_used = "lanczos3+cas";
 
+    let mut actual_preview_ratio: Option<f32> = None;
     let keys: Vec<String> = doc.assets.keys().cloned().collect();
     for key in keys {
         if let Some(bytes) = doc.assets.get(&key) {
             let img = image::load_from_memory(bytes)
                 .with_context(|| format!("failed to decode asset `{key}` for upscaling"))?
                 .to_rgba8();
+            let orig_w = img.width().max(1) as f32;
 
             let (upscaled, used_name) = upscale_rgba(&img, factor, engine)?;
             engine_used = used_name;
             last_w = upscaled.width();
             last_h = upscaled.height();
+            if key == archura_core::PREVIEW_ASSET_ID {
+                actual_preview_ratio = Some(last_w as f32 / orig_w);
+            }
 
             let mut encoded = Cursor::new(Vec::new());
             let encoder = PngEncoder::new_with_quality(
@@ -76,7 +87,8 @@ pub fn upscale_document_pixels(
     }
 
     if assets_upscaled > 0 {
-        doc.manifest.scale_factor = (doc.manifest.scale_factor * factor as f32).min(8.0);
+        let applied = actual_preview_ratio.unwrap_or(factor as f32).max(1.0);
+        doc.manifest.scale_factor = (doc.manifest.scale_factor * applied).min(8.0);
     }
 
     Ok(UpscaleReport {

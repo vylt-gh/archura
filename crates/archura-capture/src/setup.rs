@@ -232,7 +232,7 @@ pub fn run_interactive_setup(auto_yes: bool) -> Result<()> {
         && (kc.exists() || which_exists("kitty"))
     {
         let existing = std::fs::read_to_string(kc).unwrap_or_default();
-        if existing.contains("allow_remote_control") && existing.contains("listen_on") {
+        if kitty_remote_enabled_in_conf(&existing) {
             println!("  kitty remote control is already enabled in {}.", kc.display());
         } else if prompt_yes_no(
             "  Enable kitty remote control (`allow_remote_control yes` + unix socket) in kitty.conf?",
@@ -609,7 +609,7 @@ pub fn enable_kitty_remote_opt_in() -> Result<String> {
     };
     let kitty_conf = cfg.join("kitty/kitty.conf");
     let existing = std::fs::read_to_string(&kitty_conf).unwrap_or_default();
-    if existing.contains("allow_remote_control") && existing.contains("listen_on") {
+    if kitty_remote_enabled_in_conf(&existing) {
         return Ok(format!(
             "{} already configures allow_remote_control & listen_on.",
             kitty_conf.display()
@@ -638,6 +638,29 @@ pub fn enable_kitty_remote_opt_in() -> Result<String> {
     ))
 }
 
+fn kitty_remote_enabled_in_conf(text: &str) -> bool {
+    let mut has_allow = false;
+    let mut has_listen = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("allow_remote_control") {
+            let val = rest.trim().to_ascii_lowercase();
+            if val == "yes" || val == "socket-only" || val == "socket" || val == "password" {
+                has_allow = true;
+            }
+        } else if let Some(rest) = l.strip_prefix("listen_on") {
+            let val = rest.trim();
+            if !val.is_empty() && val != "none" {
+                has_listen = true;
+            }
+        }
+    }
+    has_allow && has_listen
+}
+
 pub fn run_doctor() -> DoctorReport {
     let connected_bridges = browser_bridge::list_connected_bridges();
     let cdp_endpoints = cdp::discover_cdp_endpoints();
@@ -648,7 +671,7 @@ pub fn run_doctor() -> DoctorReport {
     let kitty_available = which_exists("kitty");
     let kitty_remote_configured = dirs::config_dir()
         .and_then(|d| std::fs::read_to_string(d.join("kitty/kitty.conf")).ok())
-        .map(|s| s.contains("allow_remote_control") && s.contains("listen_on"))
+        .map(|s| kitty_remote_enabled_in_conf(&s))
         .unwrap_or(false);
     let realesrgan_available = which_exists("realesrgan-ncnn-vulkan");
 
@@ -860,5 +883,12 @@ mod tests {
             inject_exec_flags("\"/opt/My App/app\" %U", "--remote-debugging-port=9224"),
             "\"/opt/My App/app\" --remote-debugging-port=9224 %U"
         );
+    }
+
+    #[test]
+    fn kitty_remote_check_ignores_comments() {
+        assert!(!kitty_remote_enabled_in_conf("# allow_remote_control yes\n# listen_on unix:/tmp/kitty\n"));
+        assert!(!kitty_remote_enabled_in_conf("allow_remote_control no\nlisten_on unix:/tmp/kitty\n"));
+        assert!(kitty_remote_enabled_in_conf("allow_remote_control yes\nlisten_on unix:/tmp/archura-kitty\n"));
     }
 }
