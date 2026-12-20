@@ -12,7 +12,7 @@
   const MAX_VECTOR_NODES = 25000;
   const MAX_ASSETS = 512;
   const MAX_HTML_NODES = 40000;
-  const MAX_PENDING_URLS = 500;
+  const MAX_PENDING_URLS = 2000;
 
   const vw = Math.max(1, Math.round(window.innerWidth));
   const vh = Math.max(1, Math.round(window.innerHeight));
@@ -239,7 +239,12 @@
         if (!key) return null;
         if (key.startsWith("data:image/")) return key;
         if (imgDataUriCache.has(key)) return imgDataUriCache.get(key);
-        if (!el.complete || el.naturalWidth === 0) return null;
+        if (!el.complete || el.naturalWidth === 0) {
+          if (/^https?:\/\//i.test(key) && pendingImageUrls.size < MAX_PENDING_URLS) {
+            pendingImageUrls.add(key);
+          }
+          return null;
+        }
         const c = document.createElement("canvas");
         c.width = Math.max(1, el.naturalWidth);
         c.height = Math.max(1, el.naturalHeight);
@@ -786,7 +791,35 @@
   }
 
   function hasVisibleSvgShapes(svgNode) {
-    return !!svgNode.querySelector("path, circle, ellipse, rect, polygon, polyline, line, text, image, use");
+    return !!svgNode.querySelector("path, circle, ellipse, rect, polygon, polyline, line, text, image, use, foreignObject, foreignobject");
+  }
+
+  function queueSvgNestedAssets(clone) {
+    // Queue external <image href="https://..."> inside inline SVGs
+    for (const imgEl of clone.querySelectorAll("image")) {
+      const href = imgEl.getAttribute("href") || imgEl.getAttribute("xlink:href");
+      if (href && /^https?:\/\//i.test(href) && pendingImageUrls.size < MAX_PENDING_URLS) {
+        pendingImageUrls.add(href);
+      }
+    }
+    // Queue external <img src="https://..."> inside <svg><foreignObject> (used heavily by Discord!)
+    for (const imgEl of clone.querySelectorAll("img")) {
+      const src = imgEl.getAttribute("src") || imgEl.getAttribute("currentSrc");
+      if (src && /^https?:\/\//i.test(src) && pendingImageUrls.size < MAX_PENDING_URLS) {
+        pendingImageUrls.add(src);
+      }
+    }
+    // Queue external url(https://...) inside inline style attributes (e.g. Discord folderPreviewGuildIcon)
+    const urlRe = /url\(\s*["']?(https?:\/\/[^)"'\s]+)["']?\s*\)/gi;
+    for (const styled of clone.querySelectorAll("[style]")) {
+      const st = styled.getAttribute("style") || "";
+      if (!st.includes("url(")) continue;
+      let m;
+      urlRe.lastIndex = 0;
+      while ((m = urlRe.exec(st)) !== null) {
+        if (pendingImageUrls.size < MAX_PENDING_URLS) pendingImageUrls.add(m[1]);
+      }
+    }
   }
 
   function cleanSvgMarkup(svgEl, rect, cs) {
@@ -808,14 +841,15 @@
     if (bgSvgXml && !hasVisibleSvgShapes(clone)) {
       return bgSvgXml;
     }
-    // Queue external <image href="https://..."> inside inline SVGs for CORS-free inlining
-    for (const imgEl of clone.querySelectorAll("image")) {
-      const href = imgEl.getAttribute("href") || imgEl.getAttribute("xlink:href");
-      if (href && /^https?:\/\//i.test(href) && pendingImageUrls.size < MAX_PENDING_URLS) {
-        pendingImageUrls.add(href);
-      }
+    queueSvgNestedAssets(clone);
+    // Use XMLSerializer so nested <foreignObject> HTML void tags (<img>, <br>, <hr>, <input>)
+    // are emitted as valid XML self-closing tags (<img .../>) instead of breaking SVG XML parsers!
+    let xml;
+    try {
+      xml = new XMLSerializer().serializeToString(clone);
+    } catch (_) {
+      xml = clone.outerHTML;
     }
-    let xml = clone.outerHTML;
     xml = xml.replace(/currentColor/gi, col);
     return xml;
   }
@@ -1216,6 +1250,7 @@
       clone.setAttribute("data-archura-id", archId);
       clone.setAttribute("style", style);
       const col = resolveSvgCloneColors(el, clone, cs);
+      queueSvgNestedAssets(clone);
       return clone.outerHTML.replace(/currentColor/gi, col);
     }
 

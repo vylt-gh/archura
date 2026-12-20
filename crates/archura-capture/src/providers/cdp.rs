@@ -137,11 +137,13 @@ pub fn discover_cdp_endpoints() -> Vec<DiscoveredCdp> {
     found
 }
 
-/// Minimal HTTP/1.1 GET on `127.0.0.1:<port><path>` with a tight 350ms timeout.
+/// Minimal HTTP/1.1 GET on `127.0.0.1:<port><path>` with a tight 350ms connect timeout.
+/// Stops reading immediately once `Content-Length` bytes (or chunked terminator) arrive, because
+/// newer Electron/Chromium CDP servers ignore `Connection: close` and keep the socket open!
 fn http_get_local(port: u16, path: &str) -> Result<String> {
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350))?;
-    stream.set_read_timeout(Some(Duration::from_millis(800)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(1200)))?;
     stream.set_write_timeout(Some(Duration::from_millis(350)))?;
 
     let req = format!(
@@ -149,20 +151,71 @@ fn http_get_local(port: u16, path: &str) -> Result<String> {
     );
     stream.write_all(req.as_bytes())?;
 
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    let text = String::from_utf8_lossy(&raw);
-    let Some((_, body)) = text.split_once("\r\n\r\n") else {
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let h_end = pos + 4;
+                    header_end = Some(h_end);
+                    let headers = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                    is_chunked = headers.contains("transfer-encoding: chunked")
+                        || headers.contains("transfer-encoding:chunked");
+                    for line in headers.lines() {
+                        if let Some(val) = line.strip_prefix("content-length:")
+                            && let Ok(len) = val.trim().parse::<usize>()
+                        {
+                            content_length = Some(len);
+                            break;
+                        }
+                    }
+                }
+                if let Some(h_end) = header_end {
+                    let body_bytes = &raw[h_end..];
+                    if let Some(cl) = content_length
+                        && body_bytes.len() >= cl
+                    {
+                        break;
+                    }
+                    if is_chunked
+                        && (body_bytes.ends_with(b"\r\n0\r\n\r\n")
+                            || body_bytes == b"0\r\n\r\n")
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if header_end.is_some() {
+                    break;
+                }
+                return Err(e.into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let Some(h_end) = header_end else {
         bail!("malformed HTTP response from CDP port {port}");
     };
-    // Handle chunked transfer encoding if present
-    if text
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        Ok(decode_chunked(body))
+    let body = String::from_utf8_lossy(&raw[h_end..]);
+    if is_chunked {
+        Ok(decode_chunked(&body))
+    } else if let Some(cl) = content_length {
+        Ok(String::from_utf8_lossy(&raw[h_end..raw.len().min(h_end + cl)]).into_owned())
     } else {
-        Ok(body.to_string())
+        Ok(body.into_owned())
     }
 }
 
@@ -416,25 +469,31 @@ impl DomProvider for CdpProvider {
 
             if let Some(page) = matched
                 && let Some(ws_url) = page.ws_url.as_deref()
-                && let Ok((mut snap, platform_fonts)) = eval_snapshot_via_cdp(ws_url, crop_in_window)
             {
-                inline_pending_assets(&mut snap);
-                let url = if snap.url.is_empty() {
-                    None
-                } else {
-                    Some(snap.url.clone())
-                };
-                let mut res = snapshot_to_result(
-                    snap,
-                    DomSource::Cdp {
-                        app: target.app_class.clone(),
-                        url,
-                    },
-                );
-                if !platform_fonts.is_empty() {
-                    apply_cdp_platform_fonts(&mut res.root, &platform_fonts);
+                match eval_snapshot_via_cdp(ws_url, crop_in_window) {
+                    Ok((mut snap, platform_fonts)) => {
+                        inline_pending_assets(&mut snap);
+                        let url = if snap.url.is_empty() {
+                            None
+                        } else {
+                            Some(snap.url.clone())
+                        };
+                        let mut res = snapshot_to_result(
+                            snap,
+                            DomSource::Cdp {
+                                app: target.app_class.clone(),
+                                url,
+                            },
+                        );
+                        if !platform_fonts.is_empty() {
+                            apply_cdp_platform_fonts(&mut res.root, &platform_fonts);
+                        }
+                        return Ok(Some(res));
+                    }
+                    Err(err) => {
+                        tracing::warn!("CDP capture failed for `{}` ({ws_url}): {err:#}", target.app_class);
+                    }
                 }
-                return Ok(Some(res));
             }
         }
 
