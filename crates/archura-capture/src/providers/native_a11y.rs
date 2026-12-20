@@ -462,7 +462,9 @@ pub mod linux_atspi {
             style.fg_color = Some(fg);
             any = true;
         }
-        if let Some(bg) = attrs.get("bg-color").and_then(|s| parse_atspi_rgb(s)) {
+        if let Some(bg) = attrs.get("bg-color").and_then(|s| parse_atspi_rgb(s))
+            && bg != Color::rgb(0, 0, 0)
+        {
             style.bg_color = Some(bg);
             any = true;
         }
@@ -541,6 +543,9 @@ pub mod linux_atspi {
                 node.style = text_style;
             }
 
+            if atspi_role == AtspiRole::SpinButton {
+                node.raw_attrs.insert("archura_spinbutton".into(), "1".into());
+            }
             if role == Role::Button
                 && node.text.is_none()
                 && bounds.width > 8.0

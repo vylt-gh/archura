@@ -301,7 +301,7 @@ fn render_chrome_text(ui: &UiNode, out: &mut String) {
             .as_deref()
             .unwrap_or("Adwaita Sans, Noto Sans, sans-serif");
         let mut style = format!(
-            "left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{};font-family:{};font-size:{:.1}px;font-weight:{};text-align:{align};",
+            "left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{};font-family:{};font-size:{:.3}px;font-weight:{};text-align:{align};",
             b.x,
             b.y,
             b.width,
@@ -314,12 +314,45 @@ fn render_chrome_text(ui: &UiNode, out: &mut String) {
         if ui.style.italic {
             style.push_str("font-style:italic;");
         }
-        let _ = writeln!(
-            out,
-            "  <div class=\"n\" data-role=\"{}\" style=\"{style}\"><p class=\"txt\">{}</p></div>",
-            ui.role.label(),
-            escape_xml(txt)
-        );
+        if ui.raw_attrs.get("tabular_nums").map(String::as_str) == Some("1") {
+            style.push_str("font-variant-numeric:tabular-nums;font-feature-settings:'tnum' 1;");
+        }
+        let is_single_line = !txt.contains('\n');
+        let is_chrome_layer = ui.raw_attrs.get("chrome_layer").map(String::as_str) == Some("1");
+        if is_single_line {
+            style.push_str("display:flex;align-items:center;line-height:1;white-space:pre;overflow:visible;");
+            match ui.style.text_align {
+                TextAlign::Center => style.push_str("justify-content:center;"),
+                TextAlign::Right => style.push_str("justify-content:flex-end;"),
+                TextAlign::Left => {
+                    if let Some(ix) = ui
+                        .raw_attrs
+                        .get("ink_min_x")
+                        .and_then(|s| s.parse::<f32>().ok())
+                        && !is_chrome_layer
+                    {
+                        let _ = write!(style, "padding-left:{ix:.1}px;");
+                    } else if matches!(ui.role, Role::Button | Role::Input)
+                        && ui.style.provenance != archura_core::StyleProvenance::ExactDom
+                    {
+                        style.push_str("padding-left:6px;");
+                    }
+                }
+            }
+            let _ = writeln!(
+                out,
+                "  <div class=\"n\" data-role=\"{}\" style=\"{style}\">{}</div>",
+                ui.role.label(),
+                escape_xml(txt)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  <div class=\"n\" data-role=\"{}\" style=\"{style}\"><p class=\"txt\">{}</p></div>",
+                ui.role.label(),
+                escape_xml(txt)
+            );
+        }
     }
     for child in &ui.children {
         render_chrome_text(child, out);

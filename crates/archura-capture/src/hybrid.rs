@@ -251,8 +251,21 @@ fn enrich_node(
         } else if node.display_text().is_some() && node.children.is_empty() {
             // Real vector text node: extract exact ink color, inferred font size, and alignment,
             // and record its tight ink box to erase from the `__chrome__` layer!
-            let bg_ref = effective_bg.unwrap_or(sampled_bg);
-            if let Some(ink) = measure_text_ink(img, px, py, pw, ph, bg_ref) {
+            let is_spinbutton = node
+                .raw_attrs
+                .get("archura_spinbutton")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            let bg_ref = if is_spinbutton && ph >= 12 {
+                // Sample inside the spinbutton interior (avoiding 1px dark border stroke)
+                dominant_perimeter_color(img, px + 3, py + 3, pw.saturating_sub(6).max(2), ph.saturating_sub(6).max(2))
+            } else {
+                effective_bg.unwrap_or(sampled_bg)
+            };
+            if is_spinbutton {
+                node.style.bg_color = Some(bg_ref);
+            }
+            if let Some(ink) = measure_text_ink_opts(img, px, py, pw, ph, bg_ref, is_spinbutton) {
                 if node.style.fg_color.is_none() {
                     // Preserve intentionally muted UI labels (e.g. "+ New Tab" #686969 on #1e2020,
                     // contrast ~2.6:1) instead of overriding them to harsh white!
@@ -276,22 +289,63 @@ fn enrich_node(
                     .get("erase_full_text_span")
                     .map(|v| v == "1")
                     .unwrap_or(false);
-                let ex = (px + ink.min_x).saturating_sub(2);
-                let ey = (py + ink.min_y).saturating_sub(2);
+                let ex = (px + ink.min_x).saturating_sub(if is_spinbutton { 1 } else { 2 });
+                let ey = if is_spinbutton {
+                    (py + ink.min_y).max(py + 3).saturating_sub(1)
+                } else {
+                    (py + ink.min_y).saturating_sub(2)
+                };
                 let ew = if full_span {
                     (pw.saturating_sub(ink.min_x) + 3).min(pw)
+                } else if is_spinbutton {
+                    (ink.max_x.saturating_sub(ink.min_x) + 3).min(pw.saturating_sub(ink.min_x))
                 } else {
                     (ink.max_x.saturating_sub(ink.min_x) + 4).min(pw)
                 };
-                let eh = (ink.height + 4).min(ph);
+                let max_eh = if is_spinbutton { ph.saturating_sub(6) } else { ph };
+                let eh = (ink.height + if is_spinbutton { 2 } else { 4 }).min(max_eh);
                 let max_erase_w = if eh <= 48 { img.width() } else { img.width() / 2 };
                 if ew >= 4 && eh >= 4 && ew <= max_erase_w {
                     text_erases.push((ex, ey, ew, eh, bg_ref));
                 }
-                // Record exact first ink pixel column so left-aligned chrome labels align 1:1
-                if full_span && ink.min_x > 0 && ink.min_x < pw / 2 {
+                // Record exact first ink pixel column so left-aligned labels & spinbuttons align 1:1
+                // (trim leading spaces on `text` so `ink_min_x` isn't double-counted!)
+                if ink.min_x > 0 && ink.min_x < pw / 2 {
                     node.raw_attrs
                         .insert("ink_min_x".into(), format!("{}", ink.min_x));
+                    if node.style.text_align == TextAlign::Left
+                        && let Some(ref mut t) = node.text
+                    {
+                        let trimmed = t.trim_start();
+                        if trimmed.len() != t.len() {
+                            *t = trimmed.to_string();
+                        }
+                    }
+                }
+                // Detect GTK/Qt tabular-figure numeric readouts (e.g. Inkscape's `2600,75` / `117,91`
+                // where `1` takes full digit width via OpenType `tnum`!)
+                if let Some(txt) = node.display_text() {
+                    let trimmed = txt.trim();
+                    let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
+                    let is_numeric = digit_count >= 2
+                        && trimmed.len() <= 16
+                        && trimmed.chars().all(|c| {
+                            c.is_ascii_digit()
+                                || matches!(c, ',' | '.' | '-' | '+' | '°' | '%' | ' ' | ':' | '/')
+                        });
+                    if is_numeric {
+                        node.raw_attrs.insert("tabular_nums".into(), "1".into());
+                    }
+                }
+                if is_spinbutton {
+                    // Trim GTK's leading padding spaces (e.g. "  59%") since `ink_min_x` pins the real glyph start
+                    if let Some(ref mut t) = node.text {
+                        let trimmed = t.trim_start();
+                        if trimmed.len() != t.len() {
+                            *t = trimmed.to_string();
+                        }
+                    }
+                    node.raw_attrs.insert("lock_align".into(), "1".into());
                 }
                 // Only record font_size as unresolved/sampled if AT-SPI didn't report a native size
                 if node.style.provenance != StyleProvenance::NativeAccessibility
@@ -306,11 +360,12 @@ fn enrich_node(
                     }
                 }
                 // Detect centered vs left vs right text alignment (skip when caller locked alignment)
-                let lock_align = node
-                    .raw_attrs
-                    .get("erase_full_text_span")
-                    .map(|v| v == "1")
-                    .unwrap_or(false);
+                let lock_align = is_spinbutton
+                    || node
+                        .raw_attrs
+                        .get("erase_full_text_span")
+                        .map(|v| v == "1")
+                        .unwrap_or(false);
                 if !lock_align && node.style.text_align == TextAlign::Left && pw >= 36 {
                     let left_margin = ink.min_x as f32;
                     let right_margin = (pw.saturating_sub(1 + ink.max_x)) as f32;
@@ -349,25 +404,78 @@ struct InkMetrics {
     height: u32,
 }
 
-fn measure_text_ink(
+fn measure_text_ink_opts(
     img: &RgbaImage,
     x: u32,
     y: u32,
     w: u32,
     h: u32,
     bg: Color,
+    exclude_spin_steppers: bool,
 ) -> Option<InkMetrics> {
     // For single-line controls (tabs, buttons, URL bars with h <= 36), scan from the exact box
     // boundary (inset_x = 0) so glyphs flush at the left edge (e.g. Helium's `y` at x=961) are
-    // measured and cleanly erased with zero ghosting!
-    let inset_x = if h <= 36 { 0 } else { (w / 16).min(3) };
-    let inset_y = if h <= 36 { 0 } else { (h / 12).min(2) };
+    // measured and cleanly erased with zero ghosting! For spinbuttons, inset 4px vertically &
+    // horizontally so the 1px outer border never merges with the text or `−`/`+` steppers.
+    let inset_x = if exclude_spin_steppers {
+        4.min(w / 8)
+    } else if h <= 36 {
+        0
+    } else {
+        (w / 16).min(3)
+    };
+    let inset_y = if exclude_spin_steppers {
+        4.min(h / 4)
+    } else if h <= 36 {
+        0
+    } else {
+        (h / 12).min(2)
+    };
     let x0 = x + inset_x;
     let y0 = y + inset_y;
-    let x1 = x + w.saturating_sub(inset_x);
+    let mut x1 = x + w.saturating_sub(inset_x);
     let y1 = y + h.saturating_sub(inset_y);
     if x1 <= x0 + 2 || y1 <= y0 + 2 {
         return None;
+    }
+
+    // For GTK/Qt spinbuttons (`[  0,000  −  + ]`), find the rightmost two compact stepper icon
+    // column runs in the right half and stop `x1` before them so `−` and `+` are never erased!
+    if exclude_spin_steppers && w >= 60 {
+        let scan_w = (x1 - x0) as usize;
+        let mut active_cols = vec![false; scan_w];
+        for py in y0..y1 {
+            for dx in 0..scan_w {
+                let p = img.get_pixel(x0 + dx as u32, py).0;
+                if color_dist(Color::rgb(p[0], p[1], p[2]), bg) >= 36 {
+                    active_cols[dx] = true;
+                }
+            }
+        }
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut cur_start: Option<usize> = None;
+        for (i, &on) in active_cols.iter().enumerate() {
+            if on && cur_start.is_none() {
+                cur_start = Some(i);
+            } else if !on && let Some(s) = cur_start.take() {
+                runs.push((s, i - 1));
+            }
+        }
+        if let Some(s) = cur_start {
+            runs.push((s, scan_w - 1));
+        }
+        if runs.len() >= 3 {
+            let r_last = runs[runs.len() - 1];
+            let r_prev = runs[runs.len() - 2];
+            let both_compact = (r_last.1 - r_last.0 + 1) <= 20 && (r_prev.1 - r_prev.0 + 1) <= 20;
+            let in_right_half = inset_x + r_prev.0 as u32 >= w * 42 / 100;
+            if both_compact && in_right_half {
+                let cutoff = x0 + r_prev.0 as u32;
+                if cutoff > x0 + 6 {
+                    x1 = cutoff.saturating_sub(2).max(x0 + 4);
+                }
+            }
+        }
     }
 
     let mut min_ix = u32::MAX;
@@ -690,5 +798,56 @@ mod tests {
         assert_eq!(merged.children[1].style.bg_color, Some(Color::rgb(220, 20, 80)));
         assert_eq!(merged.children[1].style.fg_color, Some(Color::rgb(255, 255, 255)));
         assert_eq!(merged.children[1].style.text_align, TextAlign::Center);
+    }
+
+    #[test]
+    fn spinbutton_preserves_steppers_and_tags_tabular_nums() {
+        let mut img = RgbaImage::from_pixel(120, 30, Rgba([40, 40, 40, 255]));
+        // 1px dark outer border
+        for x in 0..120 {
+            img.put_pixel(x, 0, Rgba([18, 18, 18, 255]));
+            img.put_pixel(x, 29, Rgba([18, 18, 18, 255]));
+        }
+        for y in 0..30 {
+            img.put_pixel(0, y, Rgba([18, 18, 18, 255]));
+            img.put_pixel(119, y, Rgba([18, 18, 18, 255]));
+        }
+        // Numeric text ink ("59%") around x=16..42
+        for y in 10..20 {
+            for x in 16..42 {
+                img.put_pixel(x, y, Rgba([240, 240, 240, 255]));
+            }
+        }
+        // Minus stepper around x=78..88 and plus stepper around x=98..108
+        for x in 78..88 {
+            img.put_pixel(x, 15, Rgba([220, 220, 220, 255]));
+        }
+        for x in 98..108 {
+            img.put_pixel(x, 15, Rgba([220, 220, 220, 255]));
+        }
+        for y in 10..20 {
+            img.put_pixel(103, y, Rgba([220, 220, 220, 255]));
+        }
+
+        let mut root = UiNode::new("root", Role::Window, Rect::new(0.0, 0.0, 120.0, 30.0));
+        let mut spin = UiNode::new("spin-1", Role::Input, Rect::new(0.0, 0.0, 120.0, 30.0));
+        spin.text = Some("  59%".into());
+        spin.style.font_size = 13.333;
+        spin.style.provenance = StyleProvenance::NativeAccessibility;
+        spin.raw_attrs.insert("archura_spinbutton".into(), "1".into());
+        root.children.push(spin);
+
+        let (merged, assets, _, _, _) = merge_tree_with_pixels(Some(root), Some(&img), 1.0, "inkscape");
+        let node = &merged.children[0];
+        assert_eq!(node.text.as_deref(), Some("59%"), "leading spaces should be trimmed when ink_min_x is recorded");
+        assert_eq!(node.raw_attrs.get("ink_min_x").map(String::as_str), Some("16"));
+        assert_eq!(node.raw_attrs.get("tabular_nums").map(String::as_str), Some("1"));
+        assert_eq!(node.style.text_align, TextAlign::Left);
+        // Verify minus and plus steppers are still intact in __chrome__ PNG!
+        let chrome_bytes = assets.get(CHROME_ASSET_ID).expect("__chrome__ asset missing");
+        let chrome_img = image::load_from_memory(chrome_bytes).unwrap().to_rgba8();
+        assert!(chrome_img.get_pixel(83, 15).0[0] > 180, "minus stepper must not be erased");
+        assert!(chrome_img.get_pixel(103, 15).0[0] > 180, "plus stepper must not be erased");
+        assert!(chrome_img.get_pixel(25, 15).0[0] < 80, "text ink should be erased");
     }
 }

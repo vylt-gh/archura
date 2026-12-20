@@ -462,4 +462,58 @@ mod tests {
         let md = markdown::render_markdown(&doc);
         assert!(md.contains("hello world"), "expected joined line in md, got:\n{md}");
     }
+
+    #[test]
+    fn inkscape_text_tnum_ink_min_x_and_no_chrome_double_shift() {
+        let mut doc = ArchuraDoc::new(
+            CaptureManifest {
+                format_version: FORMAT_VERSION.into(),
+                captured_at: Utc::now(),
+                os: "linux".into(),
+                backend: "atspi2".into(),
+                dom_source: archura_core::DomSource::Accessibility {
+                    backend: "atspi2".into(),
+                },
+                app_name: "inkscape".into(),
+                window_title: "test".into(),
+                original_width: 400.0,
+                original_height: 80.0,
+                scale_factor: 1.0,
+                capture_mode: CaptureMode::ActiveWindow,
+                crop_rect: None,
+                notes: vec![],
+            },
+            UiNode::new("root", Role::Window, Rect::new(0.0, 0.0, 400.0, 80.0)),
+        );
+        let mut readout = UiNode::new("num", Role::Text, Rect::new(20.0, 10.0, 80.0, 24.0));
+        readout.text = Some("117,91".into());
+        readout.style.font_family = Some("Adwaita Sans".into());
+        readout.style.font_size = 13.333;
+        readout.style.provenance = archura_core::StyleProvenance::NativeAccessibility;
+        readout.raw_attrs.insert("ink_min_x".into(), "7".into());
+        readout.raw_attrs.insert("tabular_nums".into(), "1".into());
+
+        let mut chrome_lbl = UiNode::new("chr", Role::Text, Rect::new(120.0, 10.0, 100.0, 24.0));
+        chrome_lbl.text = Some("Tab".into());
+        chrome_lbl.style.font_size = 12.0;
+        chrome_lbl.style.provenance = archura_core::StyleProvenance::NativeAccessibility;
+        chrome_lbl.raw_attrs.insert("chrome_layer".into(), "1".into());
+        chrome_lbl.raw_attrs.insert("ink_min_x".into(), "12".into());
+
+        doc.assets.insert(archura_core::CHROME_ASSET_ID.into(), vec![0u8; 4]);
+        doc.root.children.extend([readout, chrome_lbl]);
+
+        let svg_out = svg::render_svg(&doc);
+        assert!(svg_out.contains(r#"id="num-text""#) && svg_out.contains(r#"x="27.0""#), "expected ink_min_x applied once for native text:\n{svg_out}");
+        assert!(svg_out.contains(r#"font-size="13.333""#), "expected full font-size precision");
+        assert!(svg_out.contains("font-feature-settings:'tnum' 1;"), "expected OpenType tabular figures in SVG");
+        assert!(svg_out.contains(r#"id="chr-text""#) && svg_out.contains(r#"x="120.0""#), "chrome_layer must ignore ink_min_x to prevent double-shift:\n{svg_out}");
+
+        let html_out = html::render_html(&doc);
+        assert!(html_out.contains("font-variant-numeric:tabular-nums;font-feature-settings:'tnum' 1;"), "expected tabular-nums in HTML");
+        assert!(html_out.contains("padding-left:7.0px;"), "expected ink_min_x padding-left on native text in HTML");
+        assert!(!html_out.contains("padding-left:12.0px;"), "chrome_layer must ignore ink_min_x in HTML");
+        assert!(html_out.contains("display:flex;align-items:center;line-height:1;white-space:pre;overflow:visible;"), "expected single-line flex centering without pb=1");
+        assert!(!html_out.contains("padding-bottom:1px;"), "must not regress vertical alignment with padding-bottom:1px");
+    }
 }

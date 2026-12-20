@@ -645,6 +645,12 @@ fn emit_text_element(
         .filter(|s| !s.is_empty() && *s != "100%" && *s != "normal")
         .map(|s| format!(r#" font-stretch="{}""#, escape_xml(s)))
         .unwrap_or_default();
+    let has_tnum = ui.raw_attrs.get("tabular_nums").map(String::as_str) == Some("1");
+    let tnum_css = if has_tnum {
+        "font-feature-settings:'tnum' 1;"
+    } else {
+        ""
+    };
     let fvs_attr = if let Some(s) = ui
         .raw_attrs
         .get("font_variation_settings")
@@ -664,7 +670,7 @@ fn emit_text_element(
             let opsz = fs.clamp(min_opsz, max_opsz);
             full.push_str(&format!(", 'opsz' {opsz:.1}"));
         }
-        format!(r#" style="font-variation-settings:{};""#, escape_xml(&full))
+        format!(r#" style="font-variation-settings:{};{tnum_css}""#, escape_xml(&full))
     } else if let Some(axes) = font_embed::font_var_axes(fam_effective) {
         // Inkscape 1.4.x ignores `font-weight: 500` on variable `wght` fonts (like Roboto webfont)
         // and defaults variable `opsz` fonts (like Adwaita Sans) to Display `opsz=32` unless
@@ -677,28 +683,43 @@ fn emit_text_element(
             let opsz = fs.clamp(min_opsz, max_opsz);
             parts.push(format!("'opsz' {opsz:.1}"));
         }
-        if parts.is_empty() {
+        if parts.is_empty() && tnum_css.is_empty() {
             String::new()
+        } else if parts.is_empty() {
+            format!(r#" style="{tnum_css}""#)
         } else {
-            format!(r#" style="font-variation-settings:{};""#, parts.join(", "))
+            format!(r#" style="font-variation-settings:{};{tnum_css}""#, parts.join(", "))
         }
+    } else if !tnum_css.is_empty() {
+        format!(r#" style="{tnum_css}""#)
     } else {
         String::new()
     };
 
-    let (anchor, tx) = match ui.style.text_align {
-        TextAlign::Center => ("middle", b.x + b.width * 0.5),
-        TextAlign::Right => ("end", b.right() - 2.0),
-        TextAlign::Left => (
-            "start",
-            b.x + if matches!(ui.role, Role::Button | Role::Input)
-                && ui.style.provenance != StyleProvenance::ExactDom
-            {
-                6.0
-            } else {
-                0.0
-            },
-        ),
+    let is_chrome_layer = ui.raw_attrs.get("chrome_layer").map(String::as_str) == Some("1");
+    let (anchor, tx) = if let Some(ix) = ui
+        .raw_attrs
+        .get("ink_min_x")
+        .and_then(|s| s.parse::<f32>().ok())
+        && !is_chrome_layer
+        && ui.style.text_align == TextAlign::Left
+    {
+        ("start", b.x + ix)
+    } else {
+        match ui.style.text_align {
+            TextAlign::Center => ("middle", b.x + b.width * 0.5),
+            TextAlign::Right => ("end", b.right() - 2.0),
+            TextAlign::Left => (
+                "start",
+                b.x + if matches!(ui.role, Role::Button | Role::Input)
+                    && ui.style.provenance != StyleProvenance::ExactDom
+                {
+                    6.0
+                } else {
+                    0.0
+                },
+            ),
+        }
     };
 
     let clip_attr = defs
@@ -712,9 +733,15 @@ fn emit_text_element(
     // Use xml:space="preserve" so leading/trailing spaces between adjacent styled runs (e.g. terminals)
     // are never collapsed by SVG parsers!
     if lines.len() <= 1 {
-        let line_box = b.height.min(fs * 1.45);
-        let vpad = ((b.height - line_box).max(0.0)) * 0.5;
-        let baseline_y = b.y + vpad + (line_box * ascender_ratio).floor();
+        let baseline_y = if ui.style.provenance == StyleProvenance::ExactDom || is_chrome_layer {
+            let line_box = b.height.min(fs * 1.45);
+            let vpad = ((b.height - line_box).max(0.0)) * 0.5;
+            b.y + vpad + (line_box * ascender_ratio).floor()
+        } else {
+            // Native GTK/Qt widget boxes center cap-height vertically inside `b.height`
+            // (empirical best match across Inkscape/Adwaita Sans: `0.5 * h + 0.37 * fs`).
+            b.y + (b.height * 0.5 + fs * 0.37).round()
+        };
         if let Some(split_idx) = ui
             .raw_attrs
             .get("url_domain_end")
@@ -729,12 +756,12 @@ fn emit_text_element(
             let dim = escape_xml(dim_hex);
             let _ = writeln!(
                 out,
-                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{dom_part}<tspan fill="{dim}">{path_part}</tspan></text>"#
+                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.3}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{dom_part}<tspan fill="{dim}">{path_part}</tspan></text>"#
             );
         } else {
             let _ = writeln!(
                 out,
-                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{}</text>"#,
+                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.3}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{}</text>"#,
                 escape_xml(txt)
             );
         }
@@ -743,7 +770,7 @@ fn emit_text_element(
         let start_y = b.y + (fs * ascender_ratio);
         let _ = write!(
             out,
-            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{start_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>"#
+            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{start_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.3}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>"#
         );
         for (idx, line) in lines.iter().enumerate() {
             let dy = if idx == 0 { 0.0 } else { line_h };

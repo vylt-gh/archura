@@ -1113,6 +1113,8 @@ fn append_chrome_strip(
                         leaf.bounds.x += ix;
                         leaf.bounds.width -= ix;
                     }
+                    // `ink_min_x` is now baked into `leaf.bounds.x`; remove so exporters never double-shift it.
+                    leaf.raw_attrs.remove("ink_min_x");
                     // Detect authentic two-tone omnibox styling (brighter domain + dimmer path) on URL bars
                     let two_tone = if leaf.role == archura_core::Role::Input {
                         chrome_vector::detect_url_two_tone(strip_img, raw_px_bounds, &txt)
