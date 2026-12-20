@@ -295,9 +295,16 @@ fn capture_target_window(
 
         // Tier 1 (Browser Bridge / CDP / BiDi) or Tier 2A (Terminal): exact computed DOM + HTML!
         // If a browser region drag overlapped browser chrome (e.g. vertical tab sidebar or top
-        // address bar), composite those exact real chrome strips alongside the live webpage DOM!
+        // address bar), extract it losslessly via AT-SPI2 (real editable vector text + cleaned
+        // chrome) when available, falling back cleanly to exact lossless PNG chrome strips.
         if let Some(ref img) = window_pixels {
-            composite_browser_chrome_strips(&mut res, img);
+            composite_browser_chrome_strips(
+                &mut res,
+                img,
+                target.as_ref(),
+                crop_in_window,
+                &app_name,
+            );
             if let Ok(png) = pixels::encode_png_fast(img) {
                 res.assets
                     .insert(archura_core::PREVIEW_ASSET_ID.to_string(), png);
@@ -364,11 +371,16 @@ fn capture_target_window(
 }
 
 /// When a dragged browser region overlaps native browser chrome (e.g. Helium's vertical tab
-/// sidebar on the left or address bar on top), composites those exact real chrome pixel strips
-/// alongside the live webpage DOM in BOTH the SVG tree and standalone HTML.
-fn composite_browser_chrome_strips(res: &mut providers::DomCaptureResult, img: &RgbaImage) {
-    use base64::Engine as _;
-
+/// sidebar on the left or address bar on top), first attempts lossless AT-SPI2 vector extraction
+/// of the native Chromium Views chrome (real editable tab titles & URL text via hybrid merge),
+/// falling back cleanly to exact lossless PNG chrome strips if AT-SPI2 isn't enabled on the browser.
+fn composite_browser_chrome_strips(
+    res: &mut providers::DomCaptureResult,
+    img: &RgbaImage,
+    target: Option<&WindowTarget>,
+    crop_in_window: Option<Rect>,
+    app_name: &str,
+) {
     let pad_l: f32 = res
         .root
         .raw_attrs
@@ -392,57 +404,232 @@ fn composite_browser_chrome_strips(res: &mut providers::DomCaptureResult, img: &
     }
     let sx = img_w / res.width;
     let sy = img_h / res.height;
+
+    // Query AT-SPI2 browser chrome (skipping DocumentWeb) once if target is a browser
+    #[cfg(target_os = "linux")]
+    let a11y_chrome_root: Option<(archura_core::UiNode, Rect)> = target
+        .filter(|t| t.is_browser())
+        .and_then(|t| {
+            let win_r = t.effective_rect();
+            let crop_off = crop_in_window.unwrap_or(Rect::new(0.0, 0.0, win_r.width, win_r.height));
+            let origin = Rect::new(win_r.x + crop_off.x, win_r.y + crop_off.y, img_w, img_h);
+            providers::native_a11y::linux_atspi::capture_browser_chrome_atspi(t)
+                .ok()
+                .flatten()
+                .map(|r| (r.root, origin))
+        });
+    #[cfg(not(target_os = "linux"))]
+    let a11y_chrome_root: Option<(archura_core::UiNode, Rect)> = {
+        let _ = (target, crop_in_window, app_name);
+        None
+    };
+
     let mut chrome_html = String::new();
 
     if pad_l > 0.5 {
         let strip_w_px = (pad_l * sx).round().clamp(1.0, img_w);
         let strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, strip_w_px, img_h), 1.0);
-        if let Ok(png) = pixels::encode_png_fast(&strip_img) {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-            let aid = "browser-chrome-left".to_string();
-            res.assets.insert(aid.clone(), png);
-            let mut node = archura_core::UiNode::new(
-                aid.clone(),
-                archura_core::Role::Image,
-                Rect::new(0.0, 0.0, pad_l, res.height),
-            );
-            node.source = archura_core::ContentSource::HybridImage { asset_id: aid };
-            node.raw_attrs.insert("object_fit".into(), "fill".into());
-            // Push at end so browser chrome edge cleanly masks any negative-x webpage overflow
-            res.root.children.push(node);
-            chrome_html.push_str(&format!(
-                "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:0;top:0;width:{pad_l:.1}px;height:{:.1}px;display:block;z-index:2147483647;pointer-events:none;\"/>",
-                res.height
-            ));
-        }
+        append_chrome_strip(
+            res,
+            &strip_img,
+            "browser-chrome-left",
+            Rect::new(0.0, 0.0, pad_l, res.height),
+            sx,
+            sy,
+            a11y_chrome_root.as_ref(),
+            app_name,
+            &mut chrome_html,
+        );
     }
 
     if pad_t > 0.5 {
         let strip_h_px = (pad_t * sy).round().clamp(1.0, img_h);
         let strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, img_w, strip_h_px), 1.0);
-        if let Ok(png) = pixels::encode_png_fast(&strip_img) {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-            let aid = "browser-chrome-top".to_string();
-            res.assets.insert(aid.clone(), png);
-            let mut node = archura_core::UiNode::new(
-                aid.clone(),
-                archura_core::Role::Image,
-                Rect::new(0.0, 0.0, res.width, pad_t),
-            );
-            node.source = archura_core::ContentSource::HybridImage { asset_id: aid };
-            node.raw_attrs.insert("object_fit".into(), "fill".into());
-            res.root.children.push(node);
-            chrome_html.push_str(&format!(
-                "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:0;top:0;width:{:.1}px;height:{pad_t:.1}px;display:block;z-index:2147483647;pointer-events:none;\"/>",
-                res.width
-            ));
-        }
+        append_chrome_strip(
+            res,
+            &strip_img,
+            "browser-chrome-top",
+            Rect::new(0.0, 0.0, res.width, pad_t),
+            sx,
+            sy,
+            a11y_chrome_root.as_ref(),
+            app_name,
+            &mut chrome_html,
+        );
     }
 
     if !chrome_html.is_empty()
         && let Some(ref mut html) = res.dom_html
     {
         *html = html.replace("<!--__ARCHURA_CHROME_STRIPS__-->", &chrome_html);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_chrome_strip(
+    res: &mut providers::DomCaptureResult,
+    strip_img: &RgbaImage,
+    aid: &str,
+    strip_rect_css: Rect,
+    sx: f32,
+    sy: f32,
+    a11y_chrome: Option<&(archura_core::UiNode, Rect)>,
+    app_name: &str,
+    chrome_html: &mut String,
+) {
+    use base64::Engine as _;
+
+    // Try lossless vector extraction for this chrome strip via AT-SPI2 + hybrid text/chrome split!
+    if let Some((a11y_root, crop_origin_screen)) = a11y_chrome {
+        let mut strip_tree = archura_core::UiNode::new(
+            format!("{aid}-root"),
+            archura_core::Role::Panel,
+            Rect::new(0.0, 0.0, strip_img.width() as f32, strip_img.height() as f32),
+        );
+        collect_a11y_chrome_leaves(
+            a11y_root,
+            crop_origin_screen.x,
+            crop_origin_screen.y,
+            strip_img.width() as f32,
+            strip_img.height() as f32,
+            &mut strip_tree.children,
+        );
+        if !strip_tree.children.is_empty() {
+            let (mut merged_root, mut merged_assets, _, _, _) =
+                hybrid::merge_tree_with_pixels(Some(strip_tree), Some(strip_img), 1.0, app_name);
+            // Emit cleaned chrome background (text interiors erased cleanly!) + real vector <text> nodes!
+            if let Some(clean_chrome_png) = merged_assets.remove(archura_core::CHROME_ASSET_ID) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&clean_chrome_png);
+                let bg_aid = format!("{aid}-bg");
+                res.assets.insert(bg_aid.clone(), clean_chrome_png);
+                let mut bg_node = archura_core::UiNode::new(
+                    bg_aid.clone(),
+                    archura_core::Role::Image,
+                    strip_rect_css,
+                );
+                bg_node.source = archura_core::ContentSource::HybridImage { asset_id: bg_aid };
+                bg_node.raw_attrs.insert("object_fit".into(), "fill".into());
+                res.root.children.push(bg_node);
+
+                chrome_html.push_str(&format!(
+                    "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;overflow:hidden;z-index:2147483647;pointer-events:none;\"><img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;inset:0;width:100%;height:100%;display:block;\"/>",
+                    strip_rect_css.x, strip_rect_css.y, strip_rect_css.width, strip_rect_css.height
+                ));
+
+                // Scale & emit all lossless vector text nodes from the AT-SPI2 browser chrome!
+                for mut leaf in std::mem::take(&mut merged_root.children) {
+                    if leaf.is_pixel_backed() {
+                        continue;
+                    }
+                    let Some(txt) = leaf.display_text().map(str::to_string) else {
+                        continue;
+                    };
+                    leaf.bounds.x = strip_rect_css.x + leaf.bounds.x / sx;
+                    leaf.bounds.y = strip_rect_css.y + leaf.bounds.y / sy;
+                    leaf.bounds.width /= sx;
+                    leaf.bounds.height /= sy;
+                    leaf.style.font_size /= sy.max(1.0);
+                    leaf.style.bg_color = None;
+                    leaf.style.border_color = None;
+                    leaf.style.border_width = 0.0;
+                    let fg = leaf
+                        .style
+                        .fg_color
+                        .unwrap_or(archura_core::Color::rgb(232, 234, 242))
+                        .to_css();
+                    let fam = leaf
+                        .style
+                        .font_family
+                        .as_deref()
+                        .unwrap_or("Noto Sans, sans-serif");
+                    let esc_txt = txt
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    chrome_html.push_str(&format!(
+                        "<span style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam};font-size:{:.1}px;font-weight:{};line-height:{:.1}px;white-space:nowrap;overflow:hidden;\">{esc_txt}</span>",
+                        leaf.bounds.x - strip_rect_css.x,
+                        leaf.bounds.y - strip_rect_css.y,
+                        leaf.bounds.width,
+                        leaf.bounds.height,
+                        leaf.style.font_size,
+                        leaf.style.font_weight,
+                        leaf.bounds.height
+                    ));
+                    res.root.children.push(leaf);
+                }
+                chrome_html.push_str("</div>");
+                return;
+            }
+        }
+    }
+
+    // Lossless PNG chrome strip fallback when browser wasn't launched with --force-renderer-accessibility
+    if let Ok(png) = pixels::encode_png_fast(strip_img) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        res.assets.insert(aid.to_string(), png);
+        let mut node = archura_core::UiNode::new(
+            aid.to_string(),
+            archura_core::Role::Image,
+            strip_rect_css,
+        );
+        node.source = archura_core::ContentSource::HybridImage {
+            asset_id: aid.to_string(),
+        };
+        node.raw_attrs.insert("object_fit".into(), "fill".into());
+        res.root.children.push(node);
+        chrome_html.push_str(&format!(
+            "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;z-index:2147483647;pointer-events:none;\"/>",
+            strip_rect_css.x, strip_rect_css.y, strip_rect_css.width, strip_rect_css.height
+        ));
+    }
+}
+
+fn collect_a11y_chrome_leaves(
+    node: &archura_core::UiNode,
+    origin_x: f32,
+    origin_y: f32,
+    strip_w: f32,
+    strip_h: f32,
+    out: &mut Vec<archura_core::UiNode>,
+) {
+    let b = node.bounds;
+    let rel_x = b.x - origin_x;
+    let rel_y = b.y - origin_y;
+    let intersects = !b.is_empty()
+        && rel_x + b.width > 1.0
+        && rel_x < strip_w - 1.0
+        && rel_y + b.height > 1.0
+        && rel_y < strip_h - 1.0;
+
+    if intersects
+        && matches!(
+            node.role,
+            archura_core::Role::Tab
+                | archura_core::Role::Input
+                | archura_core::Role::Text
+                | archura_core::Role::Button
+                | archura_core::Role::MenuItem
+        )
+        && node.display_text().is_some()
+        && b.height <= 64.0
+    {
+        let mut leaf = node.clone();
+        leaf.children.clear();
+        leaf.bounds = Rect::new(
+            rel_x.max(0.0),
+            rel_y.max(0.0),
+            (rel_x + b.width).min(strip_w) - rel_x.max(0.0),
+            (rel_y + b.height).min(strip_h) - rel_y.max(0.0),
+        );
+        if leaf.bounds.width > 4.0 && leaf.bounds.height > 4.0 {
+            out.push(leaf);
+        }
+        return;
+    }
+
+    for c in &node.children {
+        collect_a11y_chrome_leaves(c, origin_x, origin_y, strip_w, strip_h, out);
     }
 }
 
@@ -486,7 +673,7 @@ mod tests {
         };
 
         let img = image::RgbaImage::from_pixel(867, 650, image::Rgba([30, 31, 36, 255]));
-        composite_browser_chrome_strips(&mut res, &img);
+        composite_browser_chrome_strips(&mut res, &img, None, None, "helium");
 
         assert!(res.assets.contains_key("browser-chrome-left"));
         assert!(res.root.children.iter().any(|n| {

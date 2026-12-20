@@ -374,6 +374,8 @@
       font_family: cs.fontFamily || null,
       font_size: parseFloat(cs.fontSize) || 14.0,
       font_weight: Number.isFinite(fw) ? fw : 400,
+      font_stretch: cs.fontStretch && cs.fontStretch !== "100%" && cs.fontStretch !== "normal" ? cs.fontStretch : null,
+      font_variation_settings: cs.fontVariationSettings && cs.fontVariationSettings !== "normal" ? cs.fontVariationSettings : null,
       italic: cs.fontStyle === "italic" || cs.fontStyle === "oblique",
       underline: (cs.textDecorationLine || "").includes("underline"),
       opacity: parseFloat(cs.opacity) || 1.0,
@@ -739,10 +741,13 @@
           _sk: myKey,
         });
       } else if (boxStyle.bg_color || boxStyle.border_color) {
+        // Skip purely decorative empty CSS-blur sheen overlays (e.g. YouTube's filter:blur(10px) top-half
+        // button sheen) which render as hard-edged artifacts in SVG viewers without CSS filter support!
+        const isEmptyBlurDecor = (cs.filter || "").includes("blur(") && !(el.textContent || "").trim();
         // Clamp box rect to active overflow:hidden ancestor clipBox (prevents off-state animated pills
-        // like YouTube's bell halo from poking outside their parent container!)
+        // from poking outside their parent container!)
         const cb = intersectBox(rect, clipBox);
-        if (cb.width > 0.5 && cb.height > 0.5) {
+        if (!isEmptyBlurDecor && cb.width > 0.5 && cb.height > 0.5) {
           vectorCount += 1;
           vectorNodes.push({
             id: archId,

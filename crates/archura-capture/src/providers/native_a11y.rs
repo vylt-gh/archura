@@ -128,6 +128,19 @@ pub mod linux_atspi {
     }
 
     pub fn capture_window_atspi(target: &WindowTarget) -> Result<Option<DomCaptureResult>> {
+        capture_window_atspi_inner(target, false)
+    }
+
+    /// Captures ONLY native browser chrome (vertical/horizontal tabs, address bar, toolbar buttons)
+    /// via AT-SPI2, stopping immediately at `DocumentWeb` so webpage content is not re-walked.
+    pub fn capture_browser_chrome_atspi(target: &WindowTarget) -> Result<Option<DomCaptureResult>> {
+        capture_window_atspi_inner(target, true)
+    }
+
+    fn capture_window_atspi_inner(
+        target: &WindowTarget,
+        skip_document_web: bool,
+    ) -> Result<Option<DomCaptureResult>> {
         block_on(async {
             let Ok(conn) = connect_a11y_bus().await else {
                 return Ok(None);
@@ -215,7 +228,9 @@ pub mod linux_atspi {
             };
 
             let counter = AtomicUsize::new(1);
-            let Some(mut root) = walk_deep(&conn, &win_proxy, 0, &counter).await else {
+            let Some(mut root) =
+                walk_deep(&conn, &win_proxy, 0, &counter, skip_document_web).await
+            else {
                 return Ok(None);
             };
             collapse_empty_wrappers(&mut root);
@@ -401,6 +416,7 @@ pub mod linux_atspi {
         proxy: &'a AccessibleProxy<'a>,
         depth: usize,
         counter: &'a AtomicUsize,
+        skip_document_web: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<UiNode>> + 'a>> {
         Box::pin(async move {
             if depth > MAX_DEPTH || counter.load(Ordering::Relaxed) >= MAX_NODES {
@@ -408,6 +424,9 @@ pub mod linux_atspi {
             }
 
             let atspi_role = proxy.get_role().await.unwrap_or(AtspiRole::Unknown);
+            if skip_document_web && atspi_role == AtspiRole::DocumentWeb {
+                return None;
+            }
             let role = map_atspi_role(atspi_role);
             let states_set = proxy.get_state().await.unwrap_or_default();
 
@@ -494,7 +513,7 @@ pub mod linux_atspi {
             for child_ref in children_refs.into_iter().take(2000) {
                 if let Ok(child_proxy) = child_ref.as_accessible_proxy(conn).await
                     && let Some(child_node) =
-                        walk_deep(conn, &child_proxy, depth + 1, counter).await
+                        walk_deep(conn, &child_proxy, depth + 1, counter, skip_document_web).await
                 {
                     node.children.push(child_node);
                 }

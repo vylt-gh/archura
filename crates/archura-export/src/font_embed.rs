@@ -45,6 +45,10 @@ pub fn build_embedded_fonts(doc: &ArchuraDoc) -> EmbeddedFonts {
         && !web_css.trim().is_empty()
     {
         let inlined_web_css = inline_remaining_remote_font_urls(web_css.trim());
+        // Register captured webfont binaries into ~/.local/share/fonts/archura-webfonts/ on Linux
+        // so Pango/Fontconfig SVG editors (Inkscape, rsvg-convert, Gwenview) that ignore SVG
+        // `@font-face` data URIs still render the EXACT captured webfonts as editable <text>!
+        sync_webfonts_to_local_fontconfig(&inlined_web_css);
         css.push_str(&inlined_web_css);
         css.push('\n');
         for fam in extract_declared_families(&inlined_web_css) {
@@ -301,6 +305,150 @@ fn is_generic_css_family(lower: &str) -> bool {
             | "-apple-system"
             | "blinkmacsystemfont"
     )
+}
+
+/// Decodes captured Latin/default `@font-face` data URIs (including WOFF2 via `woff2_decompress`)
+/// into `~/.local/share/fonts/archura-webfonts/` (deduplicated by content hash) so Inkscape and
+/// other Fontconfig-based SVG renderers display exact web fonts as real editable `<text>`.
+fn sync_webfonts_to_local_fontconfig(css: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let cache_dir = PathBuf::from(home).join(".local/share/fonts/archura-webfonts");
+        if std::fs::create_dir_all(&cache_dir).is_err() {
+            return;
+        }
+
+        let mut wrote_any = false;
+        let mut seen_fam_wt = BTreeSet::new();
+        let mut pos = 0usize;
+        let lower = css.to_ascii_lowercase();
+        while let Some(rel) = lower[pos..].find("@font-face") {
+            let start = pos + rel;
+            let Some(brace_open) = css[start..].find('{') else {
+                break;
+            };
+            let body_start = start + brace_open + 1;
+            let Some(brace_close) = css[body_start..].find('}') else {
+                break;
+            };
+            let block = &css[body_start..body_start + brace_close];
+            pos = body_start + brace_close + 1;
+
+            // Keep default / Latin subsets (skip Cyrillic/Vietnamese-only subsets to avoid bloat)
+            let blk_lower = block.to_ascii_lowercase();
+            if let Some(ur_pos) = blk_lower.find("unicode-range:") {
+                let ur_rest = &block[ur_pos + "unicode-range:".len()..];
+                let ur_end = ur_rest.find(';').unwrap_or(ur_rest.len());
+                let ur_val = ur_rest[..ur_end].to_ascii_uppercase();
+                if !ur_val.contains("U+0000") && !ur_val.contains("U+0020") && !ur_val.contains("U+00-") {
+                    continue;
+                }
+            }
+
+            let fam = extract_css_prop(block, "font-family")
+                .map(|s| s.trim_matches(|c| c == '\'' || c == '"').trim().to_string())
+                .unwrap_or_default();
+            if fam.is_empty() {
+                continue;
+            }
+            let wt = extract_css_prop(block, "font-weight").unwrap_or_else(|| "400".into());
+            if !seen_fam_wt.insert((fam.to_ascii_lowercase(), wt.clone())) {
+                continue;
+            }
+
+            let Some(data_pos) = blk_lower.find("data:font/") else {
+                continue;
+            };
+            let rest = &block[data_pos + "data:font/".len()..];
+            let Some(semi) = rest.find(";base64,") else {
+                continue;
+            };
+            let ext = rest[..semi].trim().to_ascii_lowercase();
+            let b64_start = semi + ";base64,".len();
+            let b64_end = rest[b64_start..]
+                .find(|c: char| c == '\'' || c == '"' || c == ')' || c.is_whitespace())
+                .map(|i| b64_start + i)
+                .unwrap_or(rest.len());
+            let b64 = &rest[b64_start..b64_end];
+            if b64.len() < 64 {
+                continue;
+            }
+
+            // Stable FNV-1a 64-bit content hash for zero-cost deduplication
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in b64.bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let slug: String = fam
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let out_ext = if ext == "otf" { "otf" } else { "ttf" };
+            let final_path = cache_dir.join(format!("{slug}-{h:016x}.{out_ext}"));
+            if final_path.exists() {
+                continue;
+            }
+
+            let Ok(raw_bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) else {
+                continue;
+            };
+            if ext == "woff2" {
+                let tmp_w2 = cache_dir.join(format!(".tmp-{slug}-{h:016x}.woff2"));
+                let tmp_ttf = cache_dir.join(format!(".tmp-{slug}-{h:016x}.ttf"));
+                if std::fs::write(&tmp_w2, &raw_bytes).is_ok() {
+                    let ok = Command::new("woff2_decompress")
+                        .arg(&tmp_w2)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let _ = std::fs::remove_file(&tmp_w2);
+                    if ok && tmp_ttf.exists() {
+                        if std::fs::rename(&tmp_ttf, &final_path).is_ok() {
+                            wrote_any = true;
+                        } else {
+                            let _ = std::fs::remove_file(&tmp_ttf);
+                        }
+                    }
+                }
+            } else if matches!(ext.as_str(), "ttf" | "otf") {
+                if std::fs::write(&final_path, &raw_bytes).is_ok() {
+                    wrote_any = true;
+                }
+            }
+        }
+
+        if wrote_any {
+            let _ = Command::new("fc-cache")
+                .arg(&cache_dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = css;
+    }
+}
+
+fn extract_css_prop(block: &str, prop: &str) -> Option<String> {
+    let lower = block.to_ascii_lowercase();
+    let needle = format!("{prop}:");
+    let pos = lower.find(&needle)?;
+    let rest = &block[pos + needle.len()..];
+    let end = rest.find(';').unwrap_or(rest.len());
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
 }
 
 fn extract_declared_families(css: &str) -> Vec<String> {

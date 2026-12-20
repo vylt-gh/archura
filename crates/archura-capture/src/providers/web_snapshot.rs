@@ -70,6 +70,10 @@ pub struct WebStyle {
     #[serde(default)]
     pub font_weight: u16,
     #[serde(default)]
+    pub font_stretch: Option<String>,
+    #[serde(default)]
+    pub font_variation_settings: Option<String>,
+    #[serde(default)]
     pub italic: bool,
     #[serde(default)]
     pub underline: bool,
@@ -187,6 +191,12 @@ pub fn snapshot_to_result(
         };
         if let Some(fit) = vn.object_fit {
             node.raw_attrs.insert("object_fit".into(), fit);
+        }
+        if let Some(stretch) = vn.style.font_stretch {
+            node.raw_attrs.insert("font_stretch".into(), stretch);
+        }
+        if let Some(fvs) = vn.style.font_variation_settings {
+            node.raw_attrs.insert("font_variation_settings".into(), fvs);
         }
         if let Some(aid) = vn.asset_id
             && assets.contains_key(&aid)

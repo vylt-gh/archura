@@ -22,6 +22,16 @@ struct ElectronAppSpec {
     cdp_port: u16,
 }
 
+const CHROMIUM_A11Y_BROWSERS: &[(&str, &str)] = &[
+    ("Helium", "helium.desktop"),
+    ("Helium", "helium-browser.desktop"),
+    ("Chromium", "chromium.desktop"),
+    ("Google Chrome", "google-chrome.desktop"),
+    ("Brave", "brave-browser.desktop"),
+    ("Vivaldi", "vivaldi-stable.desktop"),
+    ("Microsoft Edge", "microsoft-edge.desktop"),
+];
+
 const ELECTRON_APPS: &[ElectronAppSpec] = &[
     ElectronAppSpec { label: "Discord", desktop_file: "discord.desktop", cdp_port: 9223 },
     ElectronAppSpec { label: "Obsidian", desktop_file: "obsidian.desktop", cdp_port: 9224 },
@@ -174,6 +184,21 @@ pub fn run_interactive_setup(auto_yes: bool) -> Result<()> {
             println!("  -> Note: click Reload on 'Archura DOM Bridge' in chrome://extensions to pick up the updated snapshotter.");
         }
     }
+    let detected_browsers = detect_installed_chromium_browsers();
+    if !detected_browsers.is_empty() {
+        let names: Vec<&str> = detected_browsers.iter().map(|(l, _, _)| *l).collect();
+        println!("  Detected Chromium-family browsers for lossless native UI chrome (tabs/address bar): {}", names.join(", "));
+        if prompt_yes_no(
+            "  Enable AT-SPI2 native browser chrome (`--force-renderer-accessibility`) for detected browsers?",
+            true,
+            auto_yes,
+        ) {
+            for line in setup_chromium_browser_a11y_overrides(&detected_browsers)? {
+                println!("  -> {line}");
+            }
+            println!("  -> Restart the browser once so vertical tabs & toolbar render as lossless vector DOM.");
+        }
+    }
     println!();
 
     // 2. Electron Apps (Discord, Obsidian, VS Code, Spotify, etc.) -> User-local CDP desktop overrides
@@ -268,6 +293,15 @@ pub fn revert_setup() -> Result<Vec<String>> {
                 actions.push(format!("Removed {}", p.display()));
             }
         }
+        for (_, desktop_file) in CHROMIUM_A11Y_BROWSERS {
+            let p = apps_dir.join(desktop_file);
+            if let Ok(text) = std::fs::read_to_string(&p)
+                && text.contains(ARCHURA_MANAGED_MARKER)
+            {
+                let _ = std::fs::remove_file(&p);
+                actions.push(format!("Removed {}", p.display()));
+            }
+        }
         let _ = Command::new("update-desktop-database").arg(&apps_dir).status();
     }
 
@@ -305,6 +339,65 @@ pub fn revert_setup() -> Result<Vec<String>> {
         actions.push("Nothing to revert.".into());
     }
     Ok(actions)
+}
+
+fn detect_installed_chromium_browsers() -> Vec<(&'static str, &'static str, PathBuf)> {
+    let mut found = Vec::new();
+    let search_dirs = [
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+    ];
+    for &(label, desktop_file) in CHROMIUM_A11Y_BROWSERS {
+        for dir in &search_dirs {
+            let p = dir.join(desktop_file);
+            if p.exists() {
+                found.push((label, desktop_file, p));
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn setup_chromium_browser_a11y_overrides(
+    browsers: &[(&'static str, &'static str, PathBuf)],
+) -> Result<Vec<String>> {
+    let mut log = Vec::new();
+    let Some(data_dir) = dirs::data_local_dir() else {
+        anyhow::bail!("could not locate ~/.local/share");
+    };
+    let user_apps_dir = data_dir.join("applications");
+    std::fs::create_dir_all(&user_apps_dir)?;
+
+    for (label, desktop_file, sys_path) in browsers {
+        let content = std::fs::read_to_string(sys_path)?;
+        let mut out_lines = Vec::new();
+        out_lines.push(ARCHURA_MANAGED_MARKER.to_string());
+        for line in content.lines() {
+            if let Some(exec_val) = line.strip_prefix("Exec=") {
+                if exec_val.contains("--force-renderer-accessibility") {
+                    out_lines.push(line.to_string());
+                } else {
+                    out_lines.push(format!(
+                        "Exec={}",
+                        inject_exec_flags(exec_val, "--force-renderer-accessibility")
+                    ));
+                }
+            } else {
+                out_lines.push(line.to_string());
+            }
+        }
+        let dest = user_apps_dir.join(desktop_file);
+        std::fs::write(&dest, out_lines.join("\n") + "\n")?;
+        log.push(format!(
+            "{label} -> native UI AT-SPI2 enabled ({})",
+            dest.display()
+        ));
+    }
+    let _ = Command::new("update-desktop-database")
+        .arg(&user_apps_dir)
+        .status();
+    Ok(log)
 }
 
 fn detect_installed_electron_apps() -> Vec<(&'static ElectronAppSpec, PathBuf)> {

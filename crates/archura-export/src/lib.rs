@@ -315,6 +315,14 @@ mod tests {
         let mut run1 = UiNode::new("r1", Role::Text, Rect::new(10.0, 20.0, 60.0, 16.0));
         run1.text = Some("hello ".into());
         run1.style.font_family = Some(r#"-apple-system, "NonExistentFontXYZ", sans-serif"#.into());
+        run1.style.font_weight = 600;
+        run1.raw_attrs
+            .insert("font_variation_settings".into(), r#""wdth" 25"#.into());
+
+        // Translucent button pill (must emit SVG 1.1 6-digit hex + fill-opacity, NEVER 8-digit hex!)
+        let mut pill = UiNode::new("pill", Role::Button, Rect::new(10.0, 60.0, 92.0, 40.0));
+        pill.style.bg_color = Some(Color::rgba(255, 255, 255, 26));
+        pill.style.border_radius = 20.0;
 
         let mut run2 = UiNode::new("r2", Role::Text, Rect::new(70.0, 20.0, 60.0, 16.0));
         run2.text = Some("world".into());
@@ -328,6 +336,7 @@ mod tests {
             asset_id: "av1".into(),
         };
 
+        root.children.push(pill);
         root.children.push(run1);
         root.children.push(run2);
         root.children.push(img);
@@ -345,6 +354,9 @@ mod tests {
         );
 
         let svg = svg::render_svg(&doc);
+        assert!(svg.contains(r##"fill="#ffffff" fill-opacity="0.102""##));
+        assert!(!svg.contains("#ffffff1a"), "SVG 1.1 must never emit 8-digit hex colors");
+        assert!(svg.contains("font-variation-settings:&quot;wdth&quot; 25, &quot;wght&quot; 600;"));
         assert!(svg.contains(r#"clipPath id="archura-viewport""#));
         assert!(svg.contains(r#"clipPath id="img-clip-avatar""#));
         assert!(svg.contains(r#"rx="20.0" ry="20.0""#));

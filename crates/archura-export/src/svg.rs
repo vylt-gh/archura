@@ -42,15 +42,11 @@ pub fn render_svg(doc: &ArchuraDoc) -> String {
     }
     let _ = writeln!(out, "  </defs>");
 
-    let root_bg = doc
-        .root
-        .style
-        .bg_color
-        .unwrap_or(Color::rgb(20, 21, 27))
-        .to_hex();
+    let root_bg_c = doc.root.style.bg_color.unwrap_or(Color::rgb(20, 21, 27));
+    let (root_bg, root_bg_op) = svg_color_and_opacity(root_bg_c, "fill-opacity");
     let _ = writeln!(
         out,
-        r#"  <rect id="canvas-bg" x="0" y="0" width="{w:.1}" height="{h:.1}" fill="{root_bg}"/>"#
+        r#"  <rect id="canvas-bg" x="0" y="0" width="{w:.1}" height="{h:.1}" fill="{root_bg}"{root_bg_op}/>"#
     );
 
     // Hybrid AT-SPI mode: real chrome base layer (with text interiors cleanly erased) + real visible <text> on top
@@ -163,20 +159,19 @@ fn emit_vector_node(
             return;
         }
 
-        // 3. Vector box background / border
+        // 3. Vector box background / border (SVG 1.1 compliant 6-digit hex + fill-opacity/stroke-opacity
+        //    so Inkscape, Illustrator, Figma, and browsers all render translucent pills accurately!)
         let has_fill = ui.style.bg_color.is_some();
         let has_stroke = ui.style.border_color.is_some() && ui.style.border_width > 0.0;
         if has_fill || has_stroke {
-            let fill = ui
-                .style
-                .bg_color
-                .map(Color::to_hex)
-                .unwrap_or_else(|| "none".into());
-            let stroke = ui
-                .style
-                .border_color
-                .map(Color::to_hex)
-                .unwrap_or_else(|| "none".into());
+            let (fill, fill_op) = match ui.style.bg_color {
+                Some(c) => svg_color_and_opacity(c, "fill-opacity"),
+                None => ("none".into(), String::new()),
+            };
+            let (stroke, stroke_op) = match ui.style.border_color {
+                Some(c) if has_stroke => svg_color_and_opacity(c, "stroke-opacity"),
+                _ => ("none".into(), String::new()),
+            };
             let sw = if has_stroke {
                 ui.style.border_width.max(1.0)
             } else {
@@ -195,7 +190,7 @@ fn emit_vector_node(
             };
             let _ = writeln!(
                 out,
-                r#"    <rect id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rx:.1}" fill="{fill}" stroke="{stroke}" stroke-width="{sw:.1}"{op_attr}{crisp_attr}/>"#,
+                r#"    <rect id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rx:.1}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}/>"#,
                 b.x, b.y, b.width, b.height
             );
         }
@@ -261,16 +256,13 @@ fn emit_text_element(
 ) {
     let b = ui.bounds;
     let id = escape_xml(&ui.id);
-    let fg = ui
-        .style
-        .fg_color
-        .unwrap_or_else(|| {
-            ui.style
-                .bg_color
-                .map(Color::contrasting_text)
-                .unwrap_or(Color::rgb(236, 238, 245))
-        })
-        .to_hex();
+    let fg_c = ui.style.fg_color.unwrap_or_else(|| {
+        ui.style
+            .bg_color
+            .map(Color::contrasting_text)
+            .unwrap_or(Color::rgb(236, 238, 245))
+    });
+    let (fg, fg_op) = svg_color_and_opacity(fg_c, "fill-opacity");
     let fam_raw = ui.style.font_family.as_deref().unwrap_or("sans-serif");
     let fam_effective = stack_rewrites
         .get(fam_raw)
@@ -290,6 +282,27 @@ fn emit_text_element(
     } else {
         ""
     };
+    let stretch_attr = ui
+        .raw_attrs
+        .get("font_stretch")
+        .filter(|s| !s.is_empty() && *s != "100%" && *s != "normal")
+        .map(|s| format!(r#" font-stretch="{}""#, escape_xml(s)))
+        .unwrap_or_default();
+    let fvs_attr = ui
+        .raw_attrs
+        .get("font_variation_settings")
+        .filter(|s| !s.is_empty() && *s != "normal")
+        .map(|s| {
+            // In Pango/Inkscape, setting font-variation-settings without 'wght' resets the weight axis
+            // to 400; append "wght" {fw} so variable fonts keep their exact captured font-weight!
+            let full = if !s.contains("wght") && fw != 400 {
+                format!(r#"{s}, "wght" {fw}"#)
+            } else {
+                s.clone()
+            };
+            format!(r#" style="font-variation-settings:{};""#, escape_xml(&full))
+        })
+        .unwrap_or_default();
 
     let (anchor, tx) = match ui.style.text_align {
         TextAlign::Center => ("middle", b.x + b.width * 0.5),
@@ -306,7 +319,7 @@ fn emit_text_element(
         let baseline_y = b.y + vpad + (line_box * ascender_ratio).floor();
         let _ = writeln!(
             out,
-            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}" font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}>{}</text>"#,
+            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}>{}</text>"#,
             escape_xml(txt)
         );
     } else {
@@ -314,7 +327,7 @@ fn emit_text_element(
         let start_y = b.y + (fs * ascender_ratio);
         let _ = write!(
             out,
-            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{start_y:.1}" text-anchor="{anchor}" fill="{fg}" font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}>"#
+            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{start_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}>"#
         );
         for (idx, line) in lines.iter().enumerate() {
             let dy = if idx == 0 { 0.0 } else { line_h };
@@ -446,6 +459,18 @@ fn fetch_remote_image_uncached(url: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Formats a `Color` as SVG 1.1 compliant 6-digit `#rrggbb` + optional `fill-opacity`/`stroke-opacity`
+/// attribute (Inkscape and SVG 1.1 reject 8-digit `#rrggbbaa` hex and fall back to solid black!).
+fn svg_color_and_opacity(c: Color, opacity_attr_name: &str) -> (String, String) {
+    let hex = format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+    if c.a < 255 {
+        let a = c.a as f32 / 255.0;
+        (hex, format!(r#" {opacity_attr_name}="{a:.3}""#))
+    } else {
+        (hex, String::new())
+    }
 }
 
 pub fn escape_xml(s: &str) -> String {
