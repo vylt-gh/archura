@@ -188,9 +188,14 @@ fn emit_vector_node(
             } else {
                 String::new()
             };
+            let crisp_attr = if ui.raw_attrs.get("crisp").map(String::as_str) == Some("1") {
+                r#" shape-rendering="crispEdges""#
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                r#"    <rect id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rx:.1}" fill="{fill}" stroke="{stroke}" stroke-width="{sw:.1}"{op_attr}/>"#,
+                r#"    <rect id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rx:.1}" fill="{fill}" stroke="{stroke}" stroke-width="{sw:.1}"{op_attr}{crisp_attr}/>"#,
                 b.x, b.y, b.width, b.height
             );
         }
@@ -296,8 +301,9 @@ fn emit_text_element(
     // Use xml:space="preserve" so leading/trailing spaces between adjacent styled runs (e.g. terminals)
     // are never collapsed by SVG parsers!
     if lines.len() <= 1 {
-        let vpad = ((b.height - fs).max(0.0)) * 0.5;
-        let baseline_y = b.y + vpad + (fs * ascender_ratio);
+        let line_box = b.height.min(fs * 1.45);
+        let vpad = ((b.height - line_box).max(0.0)) * 0.5;
+        let baseline_y = b.y + vpad + (line_box * ascender_ratio).floor();
         let _ = writeln!(
             out,
             r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}" font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}>{}</text>"#,

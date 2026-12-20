@@ -25,7 +25,7 @@ impl DomProvider for TerminalProvider {
     fn capture(
         &self,
         target: &WindowTarget,
-        _crop_in_window: Option<Rect>,
+        crop_in_window: Option<Rect>,
     ) -> Result<Option<DomCaptureResult>> {
         let rect = target.effective_rect();
         let theme = ansi_dom::load_terminal_theme(&target.app_class.to_lowercase());
@@ -34,12 +34,14 @@ impl DomProvider for TerminalProvider {
         if let Some(pid) = target.pid
             && let Some(ansi) = capture_tmux_for_pid(pid)
         {
-            return Ok(Some(ansi_dom::ansi_to_dom(
+            return Ok(Some(ansi_dom::ansi_to_dom_with_grid(
                 &ansi,
                 "tmux",
                 &theme,
                 rect.width,
                 rect.height,
+                None,
+                crop_in_window,
             )));
         }
 
@@ -47,12 +49,14 @@ impl DomProvider for TerminalProvider {
         if let Some(pid) = target.pid
             && let Some(text) = capture_zellij_for_pid(pid)
         {
-            return Ok(Some(ansi_dom::ansi_to_dom(
+            return Ok(Some(ansi_dom::ansi_to_dom_with_grid(
                 &text,
                 "zellij",
                 &theme,
                 rect.width,
                 rect.height,
+                None,
+                crop_in_window,
             )));
         }
 
@@ -60,14 +64,16 @@ impl DomProvider for TerminalProvider {
 
         // 3. Try kitty remote control socket if enabled
         if cls.contains("kitty")
-            && let Some(ansi) = capture_kitty(target.pid)
+            && let Some((ansi, grid)) = capture_kitty(target.pid)
         {
-            return Ok(Some(ansi_dom::ansi_to_dom(
+            return Ok(Some(ansi_dom::ansi_to_dom_with_grid(
                 &ansi,
                 "kitty",
                 &theme,
                 rect.width,
                 rect.height,
+                grid,
+                crop_in_window,
             )));
         }
 
@@ -75,12 +81,14 @@ impl DomProvider for TerminalProvider {
         if cls.contains("wezterm")
             && let Some(ansi) = capture_wezterm()
         {
-            return Ok(Some(ansi_dom::ansi_to_dom(
+            return Ok(Some(ansi_dom::ansi_to_dom_with_grid(
                 &ansi,
                 "wezterm",
                 &theme,
                 rect.width,
                 rect.height,
+                None,
+                crop_in_window,
             )));
         }
 
@@ -89,12 +97,14 @@ impl DomProvider for TerminalProvider {
             && let Some(pid) = target.pid
             && let Some(text) = capture_konsole(pid)
         {
-            return Ok(Some(ansi_dom::ansi_to_dom(
+            return Ok(Some(ansi_dom::ansi_to_dom_with_grid(
                 &text,
                 "konsole",
                 &theme,
                 rect.width,
                 rect.height,
+                None,
+                crop_in_window,
             )));
         }
 
@@ -102,12 +112,14 @@ impl DomProvider for TerminalProvider {
         if let Some(pid) = target.pid
             && let Some(text) = capture_neovim_for_pid(pid)
         {
-            return Ok(Some(ansi_dom::ansi_to_dom(
+            return Ok(Some(ansi_dom::ansi_to_dom_with_grid(
                 &text,
                 "neovim",
                 &theme,
                 rect.width,
                 rect.height,
+                None,
+                crop_in_window,
             )));
         }
 
@@ -194,7 +206,42 @@ fn collect_descendant_pids(root_pid: u32) -> HashSet<u32> {
     result
 }
 
-fn capture_kitty(pid: Option<u32>) -> Option<String> {
+fn query_kitty_grid(sock: Option<&str>) -> Option<(usize, usize)> {
+    let mut cmd = Command::new("kitty");
+    cmd.arg("@");
+    if let Some(s) = sock {
+        cmd.args(["--to", s]);
+    }
+    cmd.arg("ls");
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let mut fallback: Option<(usize, usize)> = None;
+    for os_win in val.as_array()? {
+        for tab in os_win.get("tabs")?.as_array()? {
+            let tab_active = tab.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false);
+            for win in tab.get("windows")?.as_array()? {
+                let cols = win.get("columns").and_then(|v| v.as_u64())? as usize;
+                let lines = win.get("lines").and_then(|v| v.as_u64())? as usize;
+                if cols == 0 || lines == 0 {
+                    continue;
+                }
+                let win_active = win.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false);
+                if tab_active && win_active {
+                    return Some((cols, lines));
+                }
+                if fallback.is_none() {
+                    fallback = Some((cols, lines));
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn capture_kitty(pid: Option<u32>) -> Option<(String, Option<(usize, usize)>)> {
     let mut sockets = Vec::new();
     #[cfg(target_os = "linux")]
     if let Some(p) = pid {
@@ -248,7 +295,8 @@ fn capture_kitty(pid: Option<u32>) -> Option<String> {
         {
             let text = String::from_utf8_lossy(&out.stdout).to_string();
             if !text.trim().is_empty() {
-                return Some(text);
+                let grid = query_kitty_grid(Some(&sock));
+                return Some((text, grid));
             }
         }
     }
@@ -262,7 +310,8 @@ fn capture_kitty(pid: Option<u32>) -> Option<String> {
     {
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         if !text.trim().is_empty() {
-            return Some(text);
+            let grid = query_kitty_grid(None);
+            return Some((text, grid));
         }
     }
     None
