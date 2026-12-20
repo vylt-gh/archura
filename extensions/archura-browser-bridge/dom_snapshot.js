@@ -117,7 +117,8 @@
     "background-position", "background-repeat", "background-clip", "background-blend-mode",
     "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
     "border-collapse", "border-spacing", "table-layout",
-    "box-shadow", "text-shadow", "outline", "outline-offset", "transform", "transform-origin",
+    "box-shadow", "text-shadow", "outline", "outline-offset",
+    "transform", "transform-origin", "translate", "scale", "rotate",
     "filter", "backdrop-filter", "clip-path", "mix-blend-mode",
     "mask-image", "mask-size", "mask-position", "mask-repeat", "mask-clip", "mask-origin", "mask-composite",
     "-webkit-mask-image", "-webkit-mask-size", "-webkit-mask-position", "-webkit-mask-repeat", "-webkit-mask-clip", "-webkit-mask-origin", "-webkit-mask-composite",
@@ -145,6 +146,7 @@
     "border-top-left-radius": "0px", "border-top-right-radius": "0px",
     "border-bottom-right-radius": "0px", "border-bottom-left-radius": "0px",
     "box-shadow": "none", "text-shadow": "none", "transform": "none",
+    "translate": "none", "scale": "none", "rotate": "none",
     "filter": "none", "backdrop-filter": "none", "clip-path": "none",
     "mix-blend-mode": "normal", "text-decoration-line": "none", "text-overflow": "clip",
     "mask-image": "none", "-webkit-mask-image": "none",
@@ -546,14 +548,89 @@
     vnode.clip_radii = roundedClip.radii;
   }
 
+  function inlineSvgUses(svgEl, clone) {
+    const uses = Array.from(clone.querySelectorAll("use"));
+    if (uses.length === 0) return;
+    const doc = svgEl.ownerDocument || document;
+    for (const u of uses) {
+      const href = u.getAttribute("href") || u.getAttribute("xlink:href") || "";
+      if (!href.startsWith("#")) continue;
+      const targetId = href.slice(1);
+      const target = doc.getElementById(targetId) || doc.querySelector('[id="' + targetId.replace(/"/g, '\\"') + '"]');
+      if (!target) continue;
+      const g = doc.createElementNS("http://www.w3.org/2000/svg", "g");
+      for (const attr of ["fill", "stroke", "stroke-width", "opacity", "transform", "color", "class"]) {
+        const val = u.getAttribute(attr);
+        if (val) g.setAttribute(attr, val);
+      }
+      const ux = parseFloat(u.getAttribute("x")) || 0;
+      const uy = parseFloat(u.getAttribute("y")) || 0;
+      if ((ux || uy) && !g.getAttribute("transform")) {
+        g.setAttribute("transform", `translate(${ux},${uy})`);
+      }
+      const tTag = (target.tagName || "").toLowerCase();
+      if (tTag === "symbol") {
+        if (!clone.getAttribute("viewBox") && target.getAttribute("viewBox")) {
+          clone.setAttribute("viewBox", target.getAttribute("viewBox"));
+        }
+        for (const ch of target.childNodes) {
+          g.appendChild(ch.cloneNode(true));
+        }
+      } else {
+        g.appendChild(target.cloneNode(true));
+      }
+      // Copy fill/stroke if missing on <use> target so sprite icons (e.g. X's History/Bookmark) inherit color
+      if (!g.getAttribute("fill") && target.getAttribute("fill")) {
+        g.setAttribute("fill", target.getAttribute("fill"));
+      }
+      if (u.parentNode) {
+        u.parentNode.replaceChild(g, u);
+      }
+    }
+  }
+
+  function decodeDataSvgUrl(bgImage) {
+    if (!bgImage || !bgImage.includes("data:image/svg+xml")) return null;
+    // Match quoted URLs first so `)` inside `rgb(29, 155, 240)` never truncates the SVG data URI!
+    const m = bgImage.match(/url\(\s*"(data:image\/svg\+xml[^"]+)"\s*\)|url\(\s*'(data:image\/svg\+xml[^']+)'\s*\)|url\(\s*(data:image\/svg\+xml[^\s)]+)\s*\)/i);
+    if (!m) return null;
+    const uri = m[1] || m[2] || m[3];
+    const comma = uri.indexOf(",");
+    if (comma < 0) return null;
+    const meta = uri.slice(0, comma).toLowerCase();
+    const payload = uri.slice(comma + 1);
+    try {
+      const xml = meta.includes(";base64") ? atob(payload) : decodeURIComponent(payload);
+      if (xml.includes("<svg") && xml.includes("</svg>")) return xml.trim();
+    } catch (_) {}
+    return null;
+  }
+
   function resolveSvgCloneColors(svgEl, clone, cs) {
-    // Resolve CSS custom properties (`var(--...)`) on descendant SVG shapes using live computed styles
-    // so BOTH standalone SVG AND standalone HTML render extension/theme icons in their true colors!
+    // 1. Strip CSS-hidden inner SVG children (e.g. Control Panel for Twitter hides X logo paths
+    //    via display:none / visibility:hidden / opacity:0 while swapping background-image!)
+    //    and resolve CSS custom properties (`var(--...)`) on visible shapes.
     const origEls = svgEl.querySelectorAll("*");
     const cloneEls = clone.querySelectorAll("*");
     const count = Math.min(origEls.length, cloneEls.length);
+    const toRemove = [];
     for (let i = 0; i < count; i++) {
+      const oe = origEls[i];
       const ce = cloneEls[i];
+      const tLow = (oe.tagName || "").toLowerCase();
+      if (tLow === "defs" || tLow === "clippath" || tLow === "lineargradient" || tLow === "radialgradient" || tLow === "stop" || tLow === "filter" || tLow === "mask" || tLow === "symbol") {
+        continue;
+      }
+      const ocs = getComputedStyle(oe);
+      if (ocs.display === "none" || ocs.visibility === "hidden" || parseFloat(ocs.opacity) <= 0.01) {
+        toRemove.push(ce);
+        continue;
+      }
+      // If a parent `<g>` or shape has explicit computed opacity < 1, preserve it inline
+      const fOp = parseFloat(ocs.opacity);
+      if (Number.isFinite(fOp) && fOp < 0.999 && !ce.getAttribute("opacity")) {
+        ce.setAttribute("opacity", String(fOp));
+      }
       const fAttr = ce.getAttribute("fill");
       const sAttr = ce.getAttribute("stroke");
       const stAttr = ce.getAttribute("style");
@@ -562,7 +639,6 @@
         (sAttr && sAttr.includes("var(")) ||
         (stAttr && stAttr.includes("var("))
       ) {
-        const ocs = getComputedStyle(origEls[i]);
         if (fAttr && fAttr.includes("var(") && ocs.fill) ce.setAttribute("fill", ocs.fill);
         if (sAttr && sAttr.includes("var(") && ocs.stroke) ce.setAttribute("stroke", ocs.stroke);
         if (stAttr && stAttr.includes("var(")) {
@@ -573,12 +649,21 @@
         }
       }
     }
+    for (const dead of toRemove) {
+      if (dead.parentNode) dead.parentNode.removeChild(dead);
+    }
+    // 2. Inline any `<use href="#sprite-id">` referencing document-level SVG sprite sheets!
+    inlineSvgUses(svgEl, clone);
     const col = cs.color || "#000000";
     const computedFill = cs.fill && cs.fill !== "none" ? cs.fill : col;
     if (!clone.getAttribute("fill") || clone.getAttribute("fill") === "currentColor" || clone.getAttribute("fill").includes("var(")) {
       clone.setAttribute("fill", computedFill);
     }
     return col;
+  }
+
+  function hasVisibleSvgShapes(svgNode) {
+    return !!svgNode.querySelector("path, circle, ellipse, rect, polygon, polyline, line, text, image, use");
   }
 
   function cleanSvgMarkup(svgEl, rect, cs) {
@@ -593,6 +678,13 @@
       clone.setAttribute("viewBox", "0 0 " + rect.width.toFixed(1) + " " + rect.height.toFixed(1));
     }
     const col = resolveSvgCloneColors(svgEl, clone, cs);
+    // If an extension (e.g. Control Panel for Twitter) replaced the SVG icon via CSS
+    // `background-image: url("data:image/svg+xml,...")` while hiding its original shapes,
+    // use the decoded background SVG markup directly!
+    const bgSvgXml = decodeDataSvgUrl(cs.backgroundImage);
+    if (bgSvgXml && !hasVisibleSvgShapes(clone)) {
+      return bgSvgXml;
+    }
     // Queue external <image href="https://..."> inside inline SVGs for CORS-free inlining
     for (const imgEl of clone.querySelectorAll("image")) {
       const href = imgEl.getAttribute("href") || imgEl.getAttribute("xlink:href");
@@ -709,7 +801,7 @@
           width: Math.max(1, ln.right - ln.left),
           height: Math.max(1, ln.bottom - ln.top),
         },
-        style,
+        style: Object.assign({}, style),
         _sk: stackKey,
       };
       attachRoundedClip(vnode, roundedClip);
@@ -797,8 +889,11 @@
     }
 
     // Hoist visible position:fixed / sticky elements into top-level fixed layer so scroll offset NEVER breaks them!
+    // Pass `parentCs = null` so the hoisted root emits ALL inherited color/font properties (since `.archura-fixed`
+    // sits outside `.archura-page`!). For `position: sticky`, leave a flow spacer behind so siblings below
+    // (e.g. X's pinned tweet below the `Tweets/Replies` bar) never jump upward!
     if (!inFixedHoist && tag !== "BODY" && (cs.position === "fixed" || cs.position === "sticky") && inCrop && !isHidden) {
-      const fixedHtml = walkHtmlAndVector(el, parentCs, false, true, rootClipBox, null, ctxKey, inheritedPosLayer);
+      const fixedHtml = walkHtmlAndVector(el, null, false, true, rootClipBox, null, ctxKey, inheritedPosLayer);
       if (fixedHtml) {
         fixedLayerChunks.push(
           '<div style="position:absolute;left:' + (rect.left - crop.x).toFixed(1) +
@@ -808,6 +903,9 @@
           'px;z-index:' + (cs.zIndex !== "auto" ? cs.zIndex : "10") + ';">' +
           fixedHtml + "</div>"
         );
+      }
+      if (cs.position === "sticky") {
+        return '<div style="width:' + rect.width.toFixed(1) + 'px;height:' + rect.height.toFixed(1) + 'px;flex-shrink:0;pointer-events:none;"></div>';
       }
       return "";
     }
@@ -856,6 +954,23 @@
     if (!isHidden && inCrop && vectorCount < MAX_VECTOR_NODES) {
       const boxStyle = extractBoxStyle(cs);
       if (tag === "SVG" || tag === "svg") {
+        // If an extension (e.g. Control Panel for Twitter) put a `data:image/svg+xml` background on
+        // the <svg> (replacing/backing the original icon), emit it underneath (or in place of hidden children!)
+        const bgSvgXml = decodeDataSvgUrl(cs.backgroundImage);
+        const cleanedXml = cleanSvgMarkup(el, rect, cs);
+        if (bgSvgXml && cleanedXml !== bgSvgXml) {
+          vectorCount += 1;
+          vectorNodes.push({
+            id: archId + "-bg",
+            dom_id: archId,
+            role: "svg",
+            tag: "svg",
+            bounds: { x: rect.left - crop.x + chromePadLeft, y: rect.top - crop.y + chromePadTop, width: rect.width, height: rect.height },
+            style: boxStyle,
+            inline_svg: bgSvgXml,
+            _sk: myKey,
+          });
+        }
         vectorCount += 1;
         vectorNodes.push({
           id: archId,
@@ -864,7 +979,7 @@
           tag: "svg",
           bounds: { x: rect.left - crop.x + chromePadLeft, y: rect.top - crop.y + chromePadTop, width: rect.width, height: rect.height },
           style: boxStyle,
-          inline_svg: cleanSvgMarkup(el, rect, cs),
+          inline_svg: cleanedXml,
           _sk: myKey,
         });
       } else if (tag === "IMG" || tag === "CANVAS" || tag === "VIDEO") {
@@ -1057,6 +1172,7 @@
   // Sort vectorNodes by exact CSS 2.1 Appendix E stacking order so fixed/sticky headers & overlays
   // always paint on top of lower z-index scrolled content!
   vectorNodes.sort((a, b) => compareStackKeys(a._sk || [[0, 0, 0]], b._sk || [[0, 0, 0]]));
+  const scaledStyles = new WeakSet();
   for (const vn of vectorNodes) {
     delete vn._sk;
     // Scale webpage vector coordinates & typography by `pageScale` when browser page zoom != 100%
@@ -1076,7 +1192,8 @@
       if (vn.clip_radii) {
         vn.clip_radii = vn.clip_radii.map((r) => r * pageScale);
       }
-      if (vn.style) {
+      if (vn.style && !scaledStyles.has(vn.style)) {
+        scaledStyles.add(vn.style);
         if (vn.style.font_size) vn.style.font_size *= pageScale;
         if (vn.style.border_width) vn.style.border_width *= pageScale;
         if (vn.style.border_radius) vn.style.border_radius *= pageScale;

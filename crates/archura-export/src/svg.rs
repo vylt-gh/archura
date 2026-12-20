@@ -585,11 +585,11 @@ fn emit_text_element(
         .get("font_variation_settings")
         .filter(|s| !s.is_empty() && *s != "normal")
     {
-        // Normalize to single-quoted axis tags and explicitly preserve `wght` and CSS
-        // `font-optical-sizing: auto` (`opsz = font_size`) so Pango/Inkscape matches
-        // Chromium's exact variable-font width & weight (e.g. YouTube Marquee `wdth 25, wght 600, opsz 20`)!
+        // Always explicitly preserve `wght` (even 400!) and CSS `font-optical-sizing: auto`
+        // (`opsz = font_size`) so Pango/Inkscape never drops variable fonts (e.g. X's `CHRP` axis
+        // or YouTube Marquee) down to their thinnest master weight (200)!
         let mut full = s.replace('"', "'");
-        if !full.contains("wght") && fw != 400 {
+        if !full.contains("wght") {
             full.push_str(&format!(", 'wght' {fw}"));
         }
         if !full.contains("opsz") {

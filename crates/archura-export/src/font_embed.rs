@@ -383,7 +383,14 @@ fn sync_webfonts_to_local_fontconfig(css: &str) {
                 let ur_rest = &block[ur_pos + "unicode-range:".len()..];
                 let ur_end = ur_rest.find(';').unwrap_or(ur_rest.len());
                 let ur_val = ur_rest[..ur_end].to_ascii_uppercase();
-                if !ur_val.contains("U+0000") && !ur_val.contains("U+0020") && !ur_val.contains("U+00-") {
+                // Accept both zero-padded (`U+0000-00FF`) and short CSS forms (`U+0-FF`, used by X/Twitter)
+                let covers_basic_latin = ur_val.contains("U+0000")
+                    || ur_val.contains("U+0020")
+                    || ur_val.contains("U+00-")
+                    || ur_val.contains("U+0-")
+                    || ur_val.contains("U+000-")
+                    || ur_val.contains("U+20-");
+                if !covers_basic_latin {
                     continue;
                 }
             }
@@ -399,14 +406,16 @@ fn sync_webfonts_to_local_fontconfig(css: &str) {
                 continue;
             }
 
-            let Some(data_pos) = blk_lower.find("data:font/") else {
+            // Match ANY `data:<mime>;base64,` inside @font-face (CDNs like X/Twitter serve woff2
+            // under legacy MIME `application/font-woff` or `application/octet-stream`!)
+            let Some(data_pos) = blk_lower.find("data:") else {
                 continue;
             };
-            let rest = &block[data_pos + "data:font/".len()..];
+            let rest = &block[data_pos + "data:".len()..];
             let Some(semi) = rest.find(";base64,") else {
                 continue;
             };
-            let ext = rest[..semi].trim().to_ascii_lowercase();
+            let mime_ext = rest[..semi].trim().to_ascii_lowercase();
             let b64_start = semi + ";base64,".len();
             let b64_end = rest[b64_start..]
                 .find(|c: char| c == '\'' || c == '"' || c == ')' || c.is_whitespace())
@@ -416,6 +425,26 @@ fn sync_webfonts_to_local_fontconfig(css: &str) {
             if b64.len() < 64 {
                 continue;
             }
+
+            let Ok(raw_bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) else {
+                continue;
+            };
+            // Sniff true binary format from magic bytes
+            let ext = if raw_bytes.starts_with(b"wOF2") {
+                "woff2"
+            } else if raw_bytes.starts_with(b"OTTO") {
+                "otf"
+            } else if raw_bytes.starts_with(b"\x00\x01\x00\x00") || raw_bytes.starts_with(b"true") {
+                "ttf"
+            } else if mime_ext.ends_with("woff2") {
+                "woff2"
+            } else if mime_ext.ends_with("otf") {
+                "otf"
+            } else if mime_ext.ends_with("ttf") {
+                "ttf"
+            } else {
+                continue;
+            };
 
             // Stable FNV-1a 64-bit content hash for zero-cost deduplication
             let mut h: u64 = 0xcbf29ce484222325;
@@ -433,9 +462,6 @@ fn sync_webfonts_to_local_fontconfig(css: &str) {
                 continue;
             }
 
-            let Ok(raw_bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) else {
-                continue;
-            };
             if ext == "woff2" {
                 let tmp_w2 = cache_dir.join(format!(".tmp-{slug}-{h:016x}.woff2"));
                 let tmp_ttf = cache_dir.join(format!(".tmp-{slug}-{h:016x}.ttf"));
@@ -456,7 +482,7 @@ fn sync_webfonts_to_local_fontconfig(css: &str) {
                         }
                     }
                 }
-            } else if matches!(ext.as_str(), "ttf" | "otf") {
+            } else if matches!(ext, "ttf" | "otf") {
                 if std::fs::write(&final_path, &raw_bytes).is_ok() {
                     wrote_any = true;
                 }
