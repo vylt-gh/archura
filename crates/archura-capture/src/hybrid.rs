@@ -254,7 +254,9 @@ fn enrich_node(
             let bg_ref = effective_bg.unwrap_or(sampled_bg);
             if let Some(ink) = measure_text_ink(img, px, py, pw, ph, bg_ref) {
                 if node.style.fg_color.is_none() {
-                    let fg = if contrast_ratio(ink.color, bg_ref) >= 3.0 {
+                    // Preserve intentionally muted UI labels (e.g. "+ New Tab" #686969 on #1e2020,
+                    // contrast ~2.6:1) instead of overriding them to harsh white!
+                    let fg = if contrast_ratio(ink.color, bg_ref) >= 1.6 {
                         ink.color
                     } else {
                         bg_ref.contrasting_text()
@@ -264,13 +266,32 @@ fn enrich_node(
                         node.style.provenance = StyleProvenance::SampledFromPixels;
                     }
                 }
-                // Record tight ink rect (+1px pad) to cleanly erase rasterized glyphs on __chrome__
-                let ex = (px + ink.min_x).saturating_sub(1);
-                let ey = (py + ink.min_y).saturating_sub(1);
-                let ew = (ink.max_x.saturating_sub(ink.min_x) + 3).min(pw);
-                let eh = (ink.height + 2).min(ph);
-                if ew >= 4 && eh >= 4 && ew <= img.width() / 2 {
+                // Record tight ink rect (+1px pad) to cleanly erase rasterized glyphs on __chrome__.
+                // For single-line text (eh <= 48), allow erasing across the full width of narrow
+                // chrome strips (e.g. 205px vertical tab sidebar), and when `erase_full_text_span`
+                // is set (browser tabs with right-edge alpha fade), erase through the right edge
+                // of the text box so faded tail glyphs never ghost behind the vector text!
+                let full_span = node
+                    .raw_attrs
+                    .get("erase_full_text_span")
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                let ex = (px + ink.min_x).saturating_sub(2);
+                let ey = (py + ink.min_y).saturating_sub(2);
+                let ew = if full_span {
+                    (pw.saturating_sub(ink.min_x) + 3).min(pw)
+                } else {
+                    (ink.max_x.saturating_sub(ink.min_x) + 4).min(pw)
+                };
+                let eh = (ink.height + 4).min(ph);
+                let max_erase_w = if eh <= 48 { img.width() } else { img.width() / 2 };
+                if ew >= 4 && eh >= 4 && ew <= max_erase_w {
                     text_erases.push((ex, ey, ew, eh, bg_ref));
+                }
+                // Record exact first ink pixel column so left-aligned chrome labels align 1:1
+                if full_span && ink.min_x > 0 && ink.min_x < pw / 2 {
+                    node.raw_attrs
+                        .insert("ink_min_x".into(), format!("{}", ink.min_x));
                 }
                 // Only record font_size as unresolved/sampled if AT-SPI didn't report a native size
                 if node.style.provenance != StyleProvenance::NativeAccessibility
@@ -284,8 +305,13 @@ fn enrich_node(
                         node.unresolved_fields.push("font_size".into());
                     }
                 }
-                // Detect centered vs left vs right text alignment
-                if node.style.text_align == TextAlign::Left && pw >= 36 {
+                // Detect centered vs left vs right text alignment (skip when caller locked alignment)
+                let lock_align = node
+                    .raw_attrs
+                    .get("erase_full_text_span")
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                if !lock_align && node.style.text_align == TextAlign::Left && pw >= 36 {
                     let left_margin = ink.min_x as f32;
                     let right_margin = (pw.saturating_sub(1 + ink.max_x)) as f32;
                     let margin_diff = (left_margin - right_margin).abs();
@@ -348,7 +374,7 @@ fn measure_text_ink(
     let mut buckets: HashMap<(u8, u8, u8), (u32, u64, u64, u64)> = HashMap::new();
     let mut ink_pixels = 0u32;
 
-    let step_x = if w > 240 { 2 } else { 1 };
+    let step_x = if w > 240 && h > 48 { 2 } else { 1 };
     let step_y = if h > 90 { 2 } else { 1 };
 
     let mut py = y0;

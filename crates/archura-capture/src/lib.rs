@@ -524,6 +524,17 @@ fn append_chrome_strip(
                     let Some(txt) = leaf.display_text().map(str::to_string) else {
                         continue;
                     };
+                    // Snap left edge to exact first ink pixel measured on the real screenshot!
+                    if let Some(ix) = leaf
+                        .raw_attrs
+                        .get("ink_min_x")
+                        .and_then(|s| s.parse::<f32>().ok())
+                        && ix > 0.0
+                        && ix < leaf.bounds.width * 0.5
+                    {
+                        leaf.bounds.x += ix;
+                        leaf.bounds.width -= ix;
+                    }
                     leaf.bounds.x = strip_rect_css.x + leaf.bounds.x / sx;
                     leaf.bounds.y = strip_rect_css.y + leaf.bounds.y / sy;
                     leaf.bounds.width /= sx;
@@ -532,6 +543,10 @@ fn append_chrome_strip(
                     leaf.style.bg_color = None;
                     leaf.style.border_color = None;
                     leaf.style.border_width = 0.0;
+                    // For Role::Input in SVG, svg.rs adds +6px padding; prevent double-offset by using Role::Text
+                    if matches!(leaf.role, archura_core::Role::Input | archura_core::Role::Button) {
+                        leaf.role = archura_core::Role::Text;
+                    }
                     // Clip long tab/URL titles strictly to their chrome box in SVG so they never spill onto the webpage!
                     leaf.raw_attrs.insert(
                         "clip_bounds".into(),
@@ -615,25 +630,37 @@ fn collect_a11y_chrome_leaves(
             node.role,
             archura_core::Role::Tab
                 | archura_core::Role::Input
+                | archura_core::Role::Button
                 | archura_core::Role::Text
                 | archura_core::Role::MenuItem
         )
         && node.display_text().is_some()
-        && b.height <= 64.0
+        && b.height <= 48.0
     {
+        // Skip icon-only pinned tabs (e.g. Helium 44x30 pinned grid) and icon-only toolbar buttons!
+        if matches!(node.role, archura_core::Role::Tab | archura_core::Role::Button)
+            && (b.width < 80.0 || b.width / b.height.max(1.0) < 2.2)
+        {
+            return;
+        }
         // For address bar entries, only emit if we have real typed/URL text (not just the placeholder label)
         if node.role == archura_core::Role::Input && node.text.is_none() {
             return;
         }
         let mut x1 = rel_x;
         let mut x2 = rel_x + b.width;
-        // For browser tabs (vertical or horizontal), preserve the left ~34px favicon untouched
-        // and stop before any visible right-side Close button!
-        if node.role == archura_core::Role::Tab && b.width > 72.0 {
-            x1 += 34.0;
-            let mut right_limit = x2 - 8.0;
+        // For browser tabs & sidebar text buttons (e.g. "+ New Tab"), preserve the left ~28px
+        // icon/favicon untouched and stop before any visible right-side Close button!
+        if matches!(node.role, archura_core::Role::Tab | archura_core::Role::Button)
+            && b.width >= 80.0
+        {
+            x1 += 28.0;
+            let mut right_limit = x2 - 6.0;
             for ch in &node.children {
-                if ch.role == archura_core::Role::Button && !ch.bounds.is_empty() && ch.bounds.width > 4.0 {
+                if ch.role == archura_core::Role::Button
+                    && !ch.bounds.is_empty()
+                    && ch.bounds.width > 4.0
+                {
                     let ch_left = ch.bounds.x - origin_x;
                     if ch_left > x1 + 12.0 && ch_left < right_limit {
                         right_limit = ch_left - 4.0;
@@ -650,10 +677,20 @@ fn collect_a11y_chrome_leaves(
             let mut leaf = node.clone();
             leaf.children.clear();
             leaf.bounds = Rect::new(cx1, cy1, cx2 - cx1, cy2 - cy1);
+            // Clear Chromium Views AT-SPI2's bogus hardcoded #000000/#ffffff defaults so
+            // hybrid::merge_tree_with_pixels samples the REAL foreground & background screen colors!
+            leaf.style.fg_color = None;
+            leaf.style.bg_color = None;
+            leaf.style.border_color = None;
+            leaf.style.border_width = 0.0;
+            leaf.style.provenance = archura_core::StyleProvenance::Unresolved;
             leaf.style.text_align = archura_core::TextAlign::Left;
-            if node.role == archura_core::Role::Tab {
-                leaf.style.font_size = 12.5;
+            if matches!(node.role, archura_core::Role::Tab | archura_core::Role::Button) {
+                leaf.style.font_size = 13.0;
+            } else if node.role == archura_core::Role::Input {
+                leaf.style.font_size = 13.5;
             }
+            leaf.raw_attrs.insert("erase_full_text_span".into(), "1".into());
             out.push(leaf);
         }
         return;
