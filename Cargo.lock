@@ -132,6 +132,7 @@ dependencies = [
  "chrono",
  "dirs",
  "image",
+ "resvg 0.51.0",
  "serde",
  "serde_json",
  "tokio",
