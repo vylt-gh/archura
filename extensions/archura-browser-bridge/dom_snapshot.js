@@ -286,6 +286,21 @@
     const disp = cs.display || "";
     const parentDisp = parentCs ? (parentCs.display || "") : "";
     const isSvg = el.namespaceURI === "http://www.w3.org/2000/svg";
+    // Avoid false `text-overflow: ellipsis` (e.g. X's `Messa...` / `Follo...`) caused by freezing
+    // a fractional `getComputedStyle(el).width` onto a `white-space: nowrap` text node that was
+    // NOT actually truncated on the live page!
+    const isSimpleTextLeaf =
+      !isSvg &&
+      el.children.length === 0 &&
+      !!(el.textContent || "").trim() &&
+      cs.whiteSpace === "nowrap" &&
+      isTransparent(cs.backgroundColor) &&
+      (cs.borderTopStyle === "none" || cs.borderTopWidth === "0px") &&
+      (cs.borderLeftStyle === "none" || cs.borderLeftWidth === "0px") &&
+      el.scrollWidth <= el.clientWidth + 1;
+    const suppressFakeEllipsis =
+      isSimpleTextLeaf &&
+      (cs.textOverflow === "ellipsis" || cs.overflowX === "clip" || cs.overflowX === "hidden");
 
     // Only emit inherited properties when they differ from parent!
     for (let i = 0; i < INHERITED_PROPS.length; i++) {
@@ -300,6 +315,7 @@
     // Emit box properties (skip defaults and irrelevant background/mask/svg/transform subprops)
     for (let i = 0; i < BOX_PROPS.length; i++) {
       const p = BOX_PROPS[i];
+      if (suppressFakeEllipsis && (p === "width" || p === "overflow-x" || p === "text-overflow")) continue;
       if (!hasBgImg && (p === "background-size" || p === "background-position" || p === "background-repeat" || p === "background-clip")) continue;
       if (!hasMaskImg && (p.includes("mask-size") || p.includes("mask-position") || p.includes("mask-repeat") || p.includes("mask-clip") || p.includes("mask-origin") || p.includes("mask-composite"))) continue;
       if (!hasTransform && p === "transform-origin") continue;
