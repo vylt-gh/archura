@@ -286,21 +286,59 @@
     const disp = cs.display || "";
     const parentDisp = parentCs ? (parentCs.display || "") : "";
     const isSvg = el.namespaceURI === "http://www.w3.org/2000/svg";
-    // Avoid false `text-overflow: ellipsis` (e.g. X's `Messa...` / `Follo...`) caused by freezing
-    // a fractional `getComputedStyle(el).width` onto a `white-space: nowrap` text node that was
-    // NOT actually truncated on the live page!
+    // Avoid false `text-overflow: ellipsis` (e.g. X's `Messa...` / `Follo...`) AND false line wraps
+    // (e.g. `Joined May / 2023`, `1,072 / Following`, `Not followed by anyone you're / following`
+    // at 125%/133% zoom) caused by freezing a tight fractional `getComputedStyle(el).width` onto
+    // a single-line transparent text element whose live layout wasn't wrapped or truncated!
+    const hasNoBoxPaint =
+      isTransparent(cs.backgroundColor) &&
+      !hasBgImg &&
+      (cs.borderTopStyle === "none" || cs.borderTopWidth === "0px") &&
+      (cs.borderRightStyle === "none" || cs.borderRightWidth === "0px") &&
+      (cs.borderBottomStyle === "none" || cs.borderBottomWidth === "0px") &&
+      (cs.borderLeftStyle === "none" || cs.borderLeftWidth === "0px");
+    const isNotClipped = el.scrollWidth <= el.clientWidth + 1;
     const isSimpleTextLeaf =
       !isSvg &&
       el.children.length === 0 &&
       !!(el.textContent || "").trim() &&
       cs.whiteSpace === "nowrap" &&
-      isTransparent(cs.backgroundColor) &&
-      (cs.borderTopStyle === "none" || cs.borderTopWidth === "0px") &&
-      (cs.borderLeftStyle === "none" || cs.borderLeftWidth === "0px") &&
-      el.scrollWidth <= el.clientWidth + 1;
+      hasNoBoxPaint &&
+      isNotClipped;
     const suppressFakeEllipsis =
       isSimpleTextLeaf &&
       (cs.textOverflow === "ellipsis" || cs.overflowX === "clip" || cs.overflowX === "hidden");
+    let suppressTightTextWidth = suppressFakeEllipsis;
+    if (
+      !suppressTightTextWidth &&
+      !isSvg &&
+      hasNoBoxPaint &&
+      isNotClipped &&
+      (cs.textAlign === "left" || cs.textAlign === "start") &&
+      !["IMG", "CANVAS", "VIDEO", "INPUT", "TEXTAREA", "SELECT", "HR"].includes(el.tagName) &&
+      !!(el.textContent || "").trim()
+    ) {
+      const fSize = parseFloat(cs.fontSize) || 14;
+      const lineH = parseFloat(cs.lineHeight) || fSize * 1.35;
+      const rHeight = el.getBoundingClientRect().height;
+      const hasFlexOrGridChild =
+        disp.includes("flex") || disp.includes("grid");
+      // Only unfreeze tight auto-sized single-line text boxes (leaf text or simple inline wrapper
+      // like `<a><div><span>1,072</span> <span>Following</span></div></a>`), never full-width layout bars!
+      const isSimpleInlineWrapper =
+        !hasFlexOrGridChild &&
+        el.childElementCount <= 4 &&
+        rHeight > 0 &&
+        rHeight <= lineH * 1.55 &&
+        !el.querySelector("br, ul, ol, table, svg, img, :scope > div > div");
+      if (isSimpleInlineWrapper) {
+        const parentW = el.parentElement ? el.parentElement.getBoundingClientRect().width : 0;
+        const myW = el.getBoundingClientRect().width;
+        if (parentW <= 0 || myW < parentW - 2) {
+          suppressTightTextWidth = true;
+        }
+      }
+    }
 
     // Only emit inherited properties when they differ from parent!
     for (let i = 0; i < INHERITED_PROPS.length; i++) {
@@ -315,7 +353,8 @@
     // Emit box properties (skip defaults and irrelevant background/mask/svg/transform subprops)
     for (let i = 0; i < BOX_PROPS.length; i++) {
       const p = BOX_PROPS[i];
-      if (suppressFakeEllipsis && (p === "width" || p === "overflow-x" || p === "text-overflow")) continue;
+      if (suppressTightTextWidth && p === "width") continue;
+      if (suppressFakeEllipsis && (p === "overflow-x" || p === "text-overflow")) continue;
       if (!hasBgImg && (p === "background-size" || p === "background-position" || p === "background-repeat" || p === "background-clip")) continue;
       if (!hasMaskImg && (p.includes("mask-size") || p.includes("mask-position") || p.includes("mask-repeat") || p.includes("mask-clip") || p.includes("mask-origin") || p.includes("mask-composite"))) continue;
       if (!hasTransform && p === "transform-origin") continue;
