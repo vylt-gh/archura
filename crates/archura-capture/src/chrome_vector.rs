@@ -274,23 +274,29 @@ pub fn vectorize_chrome_strip(
         }
     }
 
-    // 4. Now that icons inside the URL pill have been vectorized, erase the raster URL pill
-    //    background so only the pure vector `<rect>` pill remains!
+    // 4. Now that icons inside the URL pill have been vectorized, erase only the raster pill
+    //    background & anti-aliased rounded corner fringe (leaving any unknown greyscale icons intact!).
     if let Some((px, py, pw, ph, pill_bg)) = url_pill_rect_px {
-        let outer_bg = sample_median_col(chrome_img, px.saturating_sub(4), py + ph / 2);
+        let outer_x = if px >= 4 { px - 4 } else { (px + pw + 3).min(chrome_img.width().saturating_sub(1)) };
+        let outer_bg = sample_median_col(chrome_img, outer_x, py + ph / 2);
         let fill_px = Rgba([outer_bg.r, outer_bg.g, outer_bg.b, 255]);
-        // Only overwrite pixels that match the pill bg or anti-aliased edge (keep any untraced colorful icon)
-        let max_d = color_dist(pill_bg, outer_bg) + 18;
+        let r_corner = (ph as f32 * 0.5).ceil() as u32 + 2;
         for y in py..(py + ph).min(chrome_img.height()) {
+            let dy = y - py;
             for x in px..(px + pw).min(chrome_img.width()) {
+                let dx = x - px;
+                let in_corner = (dx < r_corner || dx + r_corner >= pw)
+                    && (dy < r_corner || dy + r_corner >= ph);
                 let p = chrome_img.get_pixel(x, y).0;
+                let chroma = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+                if chroma > 12 {
+                    continue;
+                }
                 let c = Color::rgb(p[0], p[1], p[2]);
-                if color_dist(c, pill_bg) <= 18 || color_dist(c, outer_bg) <= max_d {
-                    // Check if it's purely along the pill_bg <-> outer_bg segment (grayscale/pill pixel)
-                    let chroma = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
-                    if chroma <= 12 {
-                        chrome_img.put_pixel(x, y, fill_px);
-                    }
+                if color_dist(c, pill_bg) <= 18
+                    || (in_corner && color_dist(c, outer_bg) <= color_dist(pill_bg, outer_bg) + 18)
+                {
+                    chrome_img.put_pixel(x, y, fill_px);
                 }
             }
         }
@@ -337,7 +343,9 @@ pub fn detect_url_two_tone(
     if max_ix < 30 {
         return None;
     }
-    let frac = (split_idx as f32 / text.len().max(1) as f32).clamp(0.1, 0.85);
+    let split_chars = text[..split_idx].chars().count();
+    let total_chars = text.chars().count().max(1);
+    let frac = (split_chars as f32 / total_chars as f32).clamp(0.1, 0.85);
     let split_px = (max_ix as f32 * frac) as u32;
     let dom_col = brightest_ink_in_span(strip_img, x0, y0, split_px.saturating_sub(2), h, bg)?;
     let path_col = brightest_ink_in_span(
@@ -631,8 +639,19 @@ fn detect_enclosing_pill(
     // Sample pill interior background near the top edge of the input box (above glyphs)
     let pill_y_sample = (inner_r.y + 1.0).clamp(0.0, img.height().saturating_sub(1) as f32) as u32;
     let pill_bg = sample_median_col(img, mid_x, pill_y_sample);
-    // Sample outer toolbar background far to the left/top of the pill
-    let outer_bg = sample_median_col(img, 200.min(img.width().saturating_sub(1)), mid_y);
+    // Sample outer toolbar background relative to `inner_r` (works for both vertical-tab Helium
+    // and classic top-tab Chrome/Brave/Vivaldi where x=200 sits inside the URL bar!)
+    let outer_x = if inner_r.x >= 48.0 {
+        (inner_r.x - 48.0) as u32
+    } else {
+        (inner_r.right() + 48.0).min(img.width().saturating_sub(2) as f32) as u32
+    };
+    let outer_y = if inner_r.y >= 6.0 {
+        (inner_r.y - 6.0) as u32
+    } else {
+        mid_y
+    };
+    let outer_bg = sample_median_col(img, outer_x.min(img.width().saturating_sub(1)), outer_y);
     if color_dist(pill_bg, outer_bg) < 12 {
         return None;
     }
