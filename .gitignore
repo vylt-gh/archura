@@ -1,0 +1,12 @@
+/target
+/spectacle/build
+**/*.rs.bk
+*.archura
+*.png
+*.pdf
+*.html
+*.svg
+!logo.svg
+!spectacle/**/*.svg
+!spectacle/**/*.png
+!spectacle/**/*.html

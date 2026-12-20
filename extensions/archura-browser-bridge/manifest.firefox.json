@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Archura DOM Bridge",
+  "version": "0.2.0",
+  "description": "Exposes live browser DOMs to Archura for faithful HTML/SVG DOM screenshots.",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "scripting",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_title": "Archura DOM Bridge"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "archura-bridge@archura.dev",
+      "strict_min_version": "109.0"
+    }
+  }
+}
