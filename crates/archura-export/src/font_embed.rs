@@ -11,7 +11,14 @@ struct CachedFontFile {
     format: &'static str,
     b64: String,
     ascender_ratio: Option<f32>,
+    has_wght: bool,
     opsz_range: Option<(f32, f32)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FontVarAxes {
+    pub has_wght: bool,
+    pub opsz_range: Option<(f32, f32)>,
 }
 
 fn font_file_cache() -> &'static Mutex<HashMap<String, Option<CachedFontFile>>> {
@@ -79,19 +86,19 @@ pub fn build_embedded_fonts(doc: &ArchuraDoc) -> EmbeddedFonts {
         }
 
         // Walk explicit non-generic families in priority order until an installed local font matches
-        let mut resolved_exact: Option<String> = None;
+        let mut resolved_exact: Option<(String, String)> = None;
         for &fam in &parts {
             let lower = fam.to_ascii_lowercase();
             if is_generic_css_family(&lower) {
                 continue;
             }
-            if resolve_font_path(fam, weight, italic).is_some() {
-                resolved_exact = Some(fam.to_string());
+            if let Some((matched_fc_fam, _)) = resolve_font_path_with_family(fam, weight, italic) {
+                resolved_exact = Some((fam.to_string(), matched_fc_fam));
                 break;
             }
         }
 
-        if let Some(fam) = resolved_exact {
+        if let Some((fam, matched_fc_fam)) = resolved_exact {
             let key = (fam.to_ascii_lowercase(), weight, italic);
             if embedded_keys.insert(key)
                 && let Some(cached) = resolve_and_load_local_font(&fam, weight, italic)
@@ -102,6 +109,15 @@ pub fn build_embedded_fonts(doc: &ArchuraDoc) -> EmbeddedFonts {
                     "@font-face {{ font-family: '{escaped_fam}'; font-weight: {weight}; font-style: {style}; src: url('data:{};base64,{}') format('{}'); }}\n",
                     cached.mime, cached.b64, cached.format
                 ));
+            }
+            // If CSS used a spelling alias (e.g. YouTube's `"Deja Vu Sans Mono"` vs Fontconfig's
+            // `"DejaVu Sans Mono"`), rewrite the SVG stack to prefix the real Fontconfig family
+            // name so Pango/Inkscape resolves the exact installed font instead of falling back!
+            if !matched_fc_fam.is_empty() && !matched_fc_fam.eq_ignore_ascii_case(&fam) {
+                let escaped_fc = matched_fc_fam.replace('\'', "");
+                stack_rewrites
+                    .entry(stack.clone())
+                    .or_insert_with(|| format!("'{escaped_fc}', {stack}"));
             }
             continue;
         }
@@ -248,17 +264,24 @@ pub fn extract_remote_font_urls(css: &str) -> BTreeSet<String> {
 /// Measures the exact OpenType baseline ratio `ascender / (ascender - descender)` for `family`
 /// via `ttf-parser` on the resolved font binary (cached per family), falling back to the generic
 /// fontconfig match when none of the named families exist locally.
-/// Returns the `(min, max)` optical-size (`opsz`) variation axis range if `family` resolves to a
-/// variable font with an `opsz` axis (e.g. `Adwaita Sans` = `(14.0, 32.0)`). Used by `svg.rs` to
-/// work around Inkscape 1.4.x defaulting variable fonts to their maximum display `opsz`!
-pub fn font_opsz_range(family: &str) -> Option<(f32, f32)> {
+/// Returns variable-font axis capabilities (`wght` / `opsz`) if `family` resolves to a local
+/// variable font (e.g. `Adwaita Sans` has `wght` + `opsz`, `Roboto` webfont has `wght`).
+/// Used by `svg.rs` so Inkscape 1.4.x honors `font-weight: 500` and optical size instead of
+/// falling back to the variable master's default axes!
+pub fn font_var_axes(family: &str) -> Option<FontVarAxes> {
     for part in family.split(',') {
         let fam = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
         if fam.is_empty() || is_generic_css_family(&fam.to_ascii_lowercase()) {
             continue;
         }
         if let Some(cached) = resolve_and_load_local_font(fam, 400, false) {
-            return cached.opsz_range;
+            if cached.has_wght || cached.opsz_range.is_some() {
+                return Some(FontVarAxes {
+                    has_wght: cached.has_wght,
+                    opsz_range: cached.opsz_range,
+                });
+            }
+            return None;
         }
     }
     None
@@ -586,7 +609,7 @@ fn load_font_file_from_path(path: &PathBuf) -> Option<CachedFontFile> {
         _ => return None,
     };
 
-    let (ascender_ratio, opsz_range) = match ttf_parser::Face::parse(&bytes, 0) {
+    let (ascender_ratio, has_wght, opsz_range) = match ttf_parser::Face::parse(&bytes, 0) {
         Ok(face) => {
             let asc = face.ascender() as f32;
             let desc = face.descender() as f32;
@@ -596,14 +619,18 @@ fn load_font_file_from_path(path: &PathBuf) -> Option<CachedFontFile> {
             } else {
                 None
             };
-            let opsz = face
-                .variation_axes()
-                .into_iter()
-                .find(|ax| ax.tag == ttf_parser::Tag::from_bytes(b"opsz"))
-                .map(|ax| (ax.min_value, ax.max_value));
-            (ratio, opsz)
+            let mut has_wght = false;
+            let mut opsz = None;
+            for ax in face.variation_axes() {
+                if ax.tag == ttf_parser::Tag::from_bytes(b"wght") {
+                    has_wght = true;
+                } else if ax.tag == ttf_parser::Tag::from_bytes(b"opsz") {
+                    opsz = Some((ax.min_value, ax.max_value));
+                }
+            }
+            (ratio, has_wght, opsz)
         }
-        Err(_) => (None, None),
+        Err(_) => (None, false, None),
     };
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -612,11 +639,16 @@ fn load_font_file_from_path(path: &PathBuf) -> Option<CachedFontFile> {
         format,
         b64,
         ascender_ratio,
+        has_wght,
         opsz_range,
     })
 }
 
 fn resolve_font_path(family: &str, weight: u16, italic: bool) -> Option<PathBuf> {
+    resolve_font_path_with_family(family, weight, italic).map(|(_, p)| p)
+}
+
+fn resolve_font_path_with_family(family: &str, weight: u16, italic: bool) -> Option<(String, PathBuf)> {
     #[cfg(target_os = "linux")]
     {
         let fc_weight = if weight >= 600 { "bold" } else { "regular" };
@@ -632,23 +664,32 @@ fn resolve_font_path(family: &str, weight: u16, italic: bool) -> Option<PathBuf>
         let txt = String::from_utf8_lossy(&out.stdout);
         let mut lines = txt.lines();
         let file = lines.next()?.trim();
-        let matched_fam = lines.next().unwrap_or("").trim().to_ascii_lowercase();
+        let matched_raw = lines.next().unwrap_or("").split(',').next().unwrap_or("").trim();
+        let matched_fam = matched_raw.to_ascii_lowercase();
         if file.is_empty() {
             return None;
         }
-        // Only embed if fontconfig actually matched the requested family (or a prefix/word of it),
-        // preventing silently embedding an unrelated fallback font under the wrong family name!
+        // Only embed if fontconfig actually matched the requested family (or a space-stripped
+        // alias like `"Deja Vu Sans Mono"` -> `"DejaVu Sans Mono"`), preventing silently embedding
+        // an unrelated fallback font under the wrong family name!
         let req_lower = family.to_ascii_lowercase();
+        let req_compact: String = req_lower.chars().filter(|c| !c.is_whitespace()).collect();
+        let matched_compact: String = matched_fam.chars().filter(|c| !c.is_whitespace()).collect();
         let req_first = req_lower.split_whitespace().next().unwrap_or(&req_lower);
         if !matched_fam.is_empty()
             && !matched_fam.contains(&req_lower)
             && !req_lower.contains(&matched_fam)
+            && !matched_compact.contains(&req_compact)
             && !matched_fam.contains(req_first)
         {
             return None;
         }
         let path = PathBuf::from(file);
-        if path.exists() { Some(path) } else { None }
+        if path.exists() {
+            Some((matched_raw.to_string(), path))
+        } else {
+            None
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {

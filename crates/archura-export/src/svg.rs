@@ -596,13 +596,23 @@ fn emit_text_element(
             full.push_str(&format!(", 'opsz' {fs:.1}"));
         }
         format!(r#" style="font-variation-settings:{};""#, escape_xml(&full))
-    } else if let Some((min_opsz, max_opsz)) = font_embed::font_opsz_range(fam_effective) {
-        // Inkscape 1.4.x defaults variable fonts with an `opsz` axis (like `Adwaita Sans` / Inter)
-        // to their maximum Display optical size (opsz=32) unless `font-variation-settings` is set!
-        let opsz = fs.clamp(min_opsz, max_opsz);
-        format!(
-            r#" style="font-variation-settings:'wght' {fw}, 'opsz' {opsz:.1};""#
-        )
+    } else if let Some(axes) = font_embed::font_var_axes(fam_effective) {
+        // Inkscape 1.4.x ignores `font-weight: 500` on variable `wght` fonts (like Roboto webfont)
+        // and defaults variable `opsz` fonts (like Adwaita Sans) to Display `opsz=32` unless
+        // `font-variation-settings` is explicitly emitted!
+        let mut parts: Vec<String> = Vec::new();
+        if axes.has_wght && (fw != 400 || axes.opsz_range.is_some()) {
+            parts.push(format!("'wght' {fw}"));
+        }
+        if let Some((min_opsz, max_opsz)) = axes.opsz_range {
+            let opsz = fs.clamp(min_opsz, max_opsz);
+            parts.push(format!("'opsz' {opsz:.1}"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(r#" style="font-variation-settings:{};""#, parts.join(", "))
+        }
     } else {
         String::new()
     };
