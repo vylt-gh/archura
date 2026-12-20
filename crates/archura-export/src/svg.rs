@@ -81,7 +81,8 @@ pub fn render_svg(doc: &ArchuraDoc) -> String {
         r#"  <rect id="canvas-bg" x="0" y="0" width="{w:.1}" height="{h:.1}" fill="{root_bg}"{root_bg_op}/>"#
     );
 
-    // Hybrid AT-SPI mode: real chrome base layer (with text interiors cleanly erased) + real visible <text> on top
+    // Hybrid AT-SPI mode: real chrome base layer (with text & vectorized UI/icons cleanly erased)
+    // + lossless vector UI controls & SVG icons + real visible <text> on top!
     if doc.has_chrome()
         && doc.dom_html.is_none()
         && let Some(chrome_png) = doc.chrome_bytes()
@@ -91,6 +92,9 @@ pub fn render_svg(doc: &ArchuraDoc) -> String {
             out,
             r#"  <image id="chrome-layer" x="0" y="0" width="{w:.1}" height="{h:.1}" preserveAspectRatio="none" href="data:image/png;base64,{b64}"/>"#
         );
+        let _ = writeln!(out, r#"  <g id="chrome-vectors">"#);
+        emit_chrome_vector_nodes(&doc.root, doc, &embedded_fonts.stack_rewrites, &defs, &mut out);
+        let _ = writeln!(out, "  </g>");
         let _ = writeln!(out, r#"  <g id="dom-text">"#);
         emit_chrome_text_nodes(&doc.root, &embedded_fonts.stack_rewrites, &mut out);
         let _ = writeln!(out, "  </g>");
@@ -577,11 +581,30 @@ fn emit_vector_node(
     }
 }
 
+fn emit_chrome_vector_nodes(
+    ui: &UiNode,
+    doc: &ArchuraDoc,
+    stack_rewrites: &HashMap<String, String>,
+    defs: &SvgDefs,
+    out: &mut String,
+) {
+    if ui.raw_attrs.get("chrome_vector").map(String::as_str) == Some("1") {
+        emit_vector_node(ui, doc, false, stack_rewrites, defs, out);
+        return;
+    }
+    for child in &ui.children {
+        emit_chrome_vector_nodes(child, doc, stack_rewrites, defs, out);
+    }
+}
+
 fn emit_chrome_text_nodes(
     ui: &UiNode,
     stack_rewrites: &HashMap<String, String>,
     out: &mut String,
 ) {
+    if ui.raw_attrs.get("chrome_vector").map(String::as_str) == Some("1") {
+        return;
+    }
     let b = ui.bounds;
     if ui.states.redacted && !b.is_empty() {
         let id = escape_xml(&ui.id);
@@ -592,8 +615,9 @@ fn emit_chrome_text_nodes(
         );
         return;
     }
+    let has_own_text = ui.raw_attrs.get("has_own_text").map(String::as_str) == Some("1");
     if !ui.is_pixel_backed()
-        && ui.children.is_empty()
+        && (ui.children.is_empty() || has_own_text)
         && !b.is_empty()
         && let Some(txt) = ui.display_text()
     {

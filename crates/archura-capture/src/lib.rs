@@ -2,6 +2,7 @@ pub mod chrome_vector;
 pub mod compositor;
 pub mod fonts;
 pub mod hybrid;
+pub mod native_vector;
 pub mod pixels;
 pub mod providers;
 pub mod setup;
@@ -438,23 +439,60 @@ fn capture_composite_region(
                 cnode.raw_attrs.insert("object_fit".into(), "fill".into());
                 win_group.children.push(cnode);
 
+                let mut vec_overlays = Vec::new();
                 let mut text_leaves = Vec::new();
-                collect_chrome_text_leaves(merged_root, &mut text_leaves);
+                collect_chrome_overlays_and_text(merged_root, &mut vec_overlays, &mut text_leaves);
+                for ov in &mut vec_overlays {
+                    remap_composite_subtree(ov, &prefix, local_client.x, local_client.y);
+                }
                 for leaf in &mut text_leaves {
                     remap_composite_subtree(leaf, &prefix, local_client.x, local_client.y);
                 }
+                // Paint vectorized chrome shapes/icons first, then crisp vector text on top!
+                win_group.children.extend(vec_overlays);
                 win_group.children.extend(text_leaves);
 
-                // HTML: use exact cleaned chrome image (or raw window pixels fallback)
+                // HTML: use exact cleaned chrome image + vectorized chrome overlays + selectable text
                 html_layers.push_str(&format!(
                     "<img src=\"data:image/png;base64,{chrome_b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;pointer-events:none;\"/>",
                     local_client.x, local_client.y, local_client.width, local_client.height
                 ));
-                // Overlay selectable text nodes in composite HTML as well
                 for leaf in win_group.children.iter().skip(1) {
-                    if let Some(txt) = leaf.display_text()
-                        && !leaf.bounds.is_empty()
-                    {
+                    if leaf.bounds.is_empty() {
+                        continue;
+                    }
+                    if leaf.raw_attrs.get("chrome_vector").map(String::as_str) == Some("1") {
+                        if let Some(ref svg_xml) = leaf.inline_svg {
+                            html_layers.push_str(&format!(
+                                "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;line-height:0;pointer-events:none;\">{svg_xml}</div>",
+                                leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height
+                            ));
+                        } else {
+                            let mut st = format!(
+                                "position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;box-sizing:border-box;pointer-events:none;",
+                                leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height
+                            );
+                            if let Some(bg) = leaf.style.bg_color {
+                                st.push_str(&format!("background:{};", bg.to_css()));
+                            }
+                            if let Some(bc) = leaf.style.border_color {
+                                st.push_str(&format!(
+                                    "border:{:.1}px solid {};",
+                                    leaf.style.border_width.max(1.0),
+                                    bc.to_css()
+                                ));
+                            }
+                            if leaf.style.border_radius > 0.1 {
+                                st.push_str(&format!(
+                                    "border-radius:{:.1}px;",
+                                    leaf.style.border_radius
+                                ));
+                            }
+                            html_layers.push_str(&format!("<div style=\"{st}\"></div>"));
+                        }
+                        continue;
+                    }
+                    if let Some(txt) = leaf.display_text() {
                         let fg = leaf
                             .style
                             .fg_color
@@ -482,7 +520,7 @@ fn capture_composite_region(
                             ""
                         };
                         html_layers.push_str(&format!(
-                            "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam};font-size:{:.3}px;font-weight:{};display:flex;align-items:center;line-height:1;white-space:pre;overflow:visible;{pad_l}{tnum}\">{esc}</div>",
+                            "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam};font-size:{:.3}px;font-weight:{};display:flex;align-items:center;line-height:1;white-space:pre;overflow:visible;transform:translateZ(0);{pad_l}{tnum}\">{esc}</div>",
                             leaf.bounds.x,
                             leaf.bounds.y,
                             leaf.bounds.width,
@@ -616,27 +654,51 @@ fn capture_composite_region(
     Ok(doc)
 }
 
-fn collect_chrome_text_leaves(node: UiNode, out: &mut Vec<UiNode>) {
+fn collect_chrome_overlays_and_text(
+    node: UiNode,
+    vec_out: &mut Vec<UiNode>,
+    text_out: &mut Vec<UiNode>,
+) {
+    if node.raw_attrs.get("chrome_vector").map(String::as_str) == Some("1") && !node.bounds.is_empty()
+    {
+        vec_out.push(node);
+        return;
+    }
     if node.states.redacted && !node.bounds.is_empty() {
         let mut r = node;
         r.children.clear();
-        out.push(r);
+        text_out.push(r);
         return;
     }
+    let has_own_text = node.raw_attrs.get("has_own_text").map(String::as_str) == Some("1");
     if !node.is_pixel_backed()
-        && node.children.is_empty()
         && !node.bounds.is_empty()
         && node.display_text().is_some()
+        && (node.children.is_empty() || has_own_text)
     {
-        let mut leaf = node;
-        leaf.style.bg_color = None;
-        leaf.style.border_color = None;
-        leaf.style.border_width = 0.0;
-        out.push(leaf);
+        let children = if has_own_text {
+            let mut copy = node.clone();
+            copy.children.clear();
+            copy.style.bg_color = None;
+            copy.style.border_color = None;
+            copy.style.border_width = 0.0;
+            text_out.push(copy);
+            node.children
+        } else {
+            let mut leaf = node;
+            leaf.style.bg_color = None;
+            leaf.style.border_color = None;
+            leaf.style.border_width = 0.0;
+            text_out.push(leaf);
+            return;
+        };
+        for ch in children {
+            collect_chrome_overlays_and_text(ch, vec_out, text_out);
+        }
         return;
     }
     for ch in node.children {
-        collect_chrome_text_leaves(ch, out);
+        collect_chrome_overlays_and_text(ch, vec_out, text_out);
     }
 }
 
@@ -1129,8 +1191,13 @@ fn append_chrome_strip(
             &mut strip_tree.children,
         );
         if !strip_tree.children.is_empty() {
-            let (mut merged_root, mut merged_assets, _, _, _) =
-                hybrid::merge_tree_with_pixels(Some(strip_tree), Some(strip_img), 1.0, app_name);
+            let (mut merged_root, mut merged_assets, _, _, _) = hybrid::merge_tree_with_pixels_opts(
+                Some(strip_tree),
+                Some(strip_img),
+                1.0,
+                app_name,
+                false,
+            );
             // Emit cleaned chrome background (text interiors erased cleanly!) + lossless vector
             // chrome pills, hairline boxes, monochrome UI icons, and real editable <text> nodes!
             if let Some(clean_chrome_png) = merged_assets.remove(archura_core::CHROME_ASSET_ID) {
@@ -1551,8 +1618,10 @@ mod tests {
         panel.children.extend([icon, cell]);
         root.children.push(panel);
 
+        let mut vecs = Vec::new();
         let mut leaves = Vec::new();
-        collect_chrome_text_leaves(root, &mut leaves);
+        collect_chrome_overlays_and_text(root, &mut vecs, &mut leaves);
+        assert!(vecs.is_empty());
         assert_eq!(leaves.len(), 1, "only leaf text nodes must remain over composite chrome");
         assert_eq!(leaves[0].id, "c1");
         assert_eq!(leaves[0].style.bg_color, None, "text leaf bg_color must be cleared so no opaque rect paints over chrome");

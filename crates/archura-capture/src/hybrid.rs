@@ -18,6 +18,16 @@ pub fn merge_tree_with_pixels(
     scale_factor: f32,
     app_name_hint: &str,
 ) -> (UiNode, BTreeMap<String, Vec<u8>>, Vec<String>, f32, f32) {
+    merge_tree_with_pixels_opts(raw_root, backup_image, scale_factor, app_name_hint, true)
+}
+
+pub fn merge_tree_with_pixels_opts(
+    raw_root: Option<UiNode>,
+    backup_image: Option<&RgbaImage>,
+    scale_factor: f32,
+    app_name_hint: &str,
+    vectorize_native_chrome: bool,
+) -> (UiNode, BTreeMap<String, Vec<u8>>, Vec<String>, f32, f32) {
     let mut assets = BTreeMap::new();
     let mut notes = Vec::new();
     let scale = scale_factor.max(1.0);
@@ -84,6 +94,23 @@ pub fn merge_tree_with_pixels(
                 let mut chrome = img.clone();
                 for (tx, ty, tw, th, fill_bg) in text_erases {
                     erase_text_region_per_row(img, &mut chrome, tx, ty, tw, th, fill_bg);
+                }
+                if vectorize_native_chrome {
+                    let vec_overlays = crate::native_vector::vectorize_native_chrome(
+                        &root,
+                        img,
+                        &mut chrome,
+                        img_scale_x,
+                        img_scale_y,
+                        app_name_hint,
+                    );
+                    if !vec_overlays.is_empty() {
+                        notes.push(format!(
+                            "Vectorized {} native UI chrome elements & SVG icons losslessly.",
+                            vec_overlays.len()
+                        ));
+                        root.children.extend(vec_overlays);
+                    }
                 }
                 if let Some(chrome_png) = encode_png(&chrome) {
                     assets.insert(CHROME_ASSET_ID.to_string(), chrome_png);
@@ -244,7 +271,12 @@ fn enrich_node(
                     ContentSource::PixelFallback { asset_id }
                 };
             }
-        } else if node.display_text().is_some() && node.children.is_empty() {
+        } else if node.display_text().is_some()
+            && (node.children.is_empty() || has_disjoint_own_text(node))
+        {
+            if !node.children.is_empty() {
+                node.raw_attrs.insert("has_own_text".into(), "1".into());
+            }
             // Real vector text node: extract exact ink color, inferred font size, and alignment,
             // and record its tight ink box to erase from the `__chrome__` layer!
             let is_spinbutton = node
@@ -1189,6 +1221,26 @@ fn translate_tree(node: &mut UiNode, dx: f32, dy: f32) {
     }
 }
 
+fn has_disjoint_own_text(node: &UiNode) -> bool {
+    if node.children.is_empty() || node.bounds.is_empty() || node.bounds.height > 48.0 {
+        return false;
+    }
+    // GTK3 `GtkNotebook` active tabs (`Role::Tab`, e.g. Inkscape's "Layers and Objects")
+    // have their own tab-header label bounds `(2003,75,121x30)` while their child tab-page panel
+    // lives completely below `(1963,110,545x1225)`. Verify every child is disjoint from `node.bounds`!
+    if !matches!(node.role, Role::Tab | Role::Menu | Role::MenuItem | Role::Button) {
+        return false;
+    }
+    let b = node.bounds;
+    node.children.iter().all(|c| {
+        c.bounds.is_empty()
+            || c.bounds.right() <= b.x + 2.0
+            || c.bounds.x >= b.right() - 2.0
+            || c.bounds.bottom() <= b.y + 2.0
+            || c.bounds.y >= b.bottom() - 2.0
+    })
+}
+
 fn prune_empty_noise(node: &mut UiNode) {
     for child in &mut node.children {
         prune_empty_noise(child);
@@ -1197,6 +1249,8 @@ fn prune_empty_noise(node: &mut UiNode) {
         !c.children.is_empty()
             || c.display_text().is_some()
             || c.is_pixel_backed()
+            || c.inline_svg.is_some()
+            || c.raw_attrs.get("chrome_vector").map(String::as_str) == Some("1")
             || c.style.bg_color.is_some()
             || c.style.border_color.is_some()
             || matches!(
@@ -1303,11 +1357,13 @@ mod tests {
         assert_eq!(node.raw_attrs.get("ink_min_x").map(String::as_str), Some("16.00"));
         assert_eq!(node.raw_attrs.get("tabular_nums").map(String::as_str), Some("1"));
         assert_eq!(node.style.text_align, TextAlign::Left);
-        // Verify minus and plus steppers are still intact in __chrome__ PNG!
+        // Verify minus and plus steppers are either preserved in __chrome__ OR upgraded to lossless vector nodes!
+        let has_vec_minus = merged.children.iter().any(|c| c.id.starts_with("cv-minus-"));
+        let has_vec_plus = merged.children.iter().any(|c| c.id.starts_with("cv-plus-"));
         let chrome_bytes = assets.get(CHROME_ASSET_ID).expect("__chrome__ asset missing");
         let chrome_img = image::load_from_memory(chrome_bytes).unwrap().to_rgba8();
-        assert!(chrome_img.get_pixel(83, 15).0[0] > 180, "minus stepper must not be erased");
-        assert!(chrome_img.get_pixel(103, 15).0[0] > 180, "plus stepper must not be erased");
+        assert!(has_vec_minus || chrome_img.get_pixel(83, 15).0[0] > 180, "minus stepper must be vectorized or preserved");
+        assert!(has_vec_plus || chrome_img.get_pixel(103, 15).0[0] > 180, "plus stepper must be vectorized or preserved");
         assert!(chrome_img.get_pixel(25, 15).0[0] < 80, "text ink should be erased");
     }
 

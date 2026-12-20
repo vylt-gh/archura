@@ -78,6 +78,7 @@ pub fn render_html(doc: &ArchuraDoc) -> String {
             content,
             "  <img class=\"n img\" style=\"left:0;top:0;width:100%;height:100%;\" alt=\"\" src=\"data:image/png;base64,{b64}\"/>"
         );
+        render_chrome_vectors(&doc.root, &mut content);
         render_chrome_text(&doc.root, &mut content);
     } else {
         render_dom_node(&doc.root, doc, &mut content);
@@ -269,7 +270,47 @@ fn render_dom_node(ui: &UiNode, doc: &ArchuraDoc, out: &mut String) {
     }
 }
 
+fn render_chrome_vectors(ui: &UiNode, out: &mut String) {
+    if ui.raw_attrs.get("chrome_vector").map(String::as_str) == Some("1") && !ui.bounds.is_empty() {
+        let b = ui.bounds;
+        if let Some(ref svg_markup) = ui.inline_svg {
+            let _ = writeln!(
+                out,
+                "  <div class=\"n\" data-role=\"Svg\" style=\"left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;line-height:0;pointer-events:none;\">{svg_markup}</div>",
+                b.x, b.y, b.width, b.height
+            );
+        } else {
+            let mut style = format!(
+                "left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;pointer-events:none;",
+                b.x, b.y, b.width, b.height
+            );
+            if let Some(bg) = ui.style.bg_color {
+                let _ = write!(style, "background:{};", bg.to_css());
+            }
+            if let Some(bc) = ui.style.border_color {
+                let bw = ui.style.border_width.max(1.0);
+                let _ = write!(style, "border:{bw:.1}px solid {};", bc.to_css());
+            }
+            if ui.style.border_radius > 0.1 {
+                let _ = write!(style, "border-radius:{:.1}px;", ui.style.border_radius);
+            }
+            let _ = writeln!(
+                out,
+                "  <div class=\"n\" data-role=\"{}\" style=\"{style}\"></div>",
+                ui.role.label()
+            );
+        }
+        return;
+    }
+    for child in &ui.children {
+        render_chrome_vectors(child, out);
+    }
+}
+
 fn render_chrome_text(ui: &UiNode, out: &mut String) {
+    if ui.raw_attrs.get("chrome_vector").map(String::as_str) == Some("1") {
+        return;
+    }
     let b = ui.bounds;
     if ui.states.redacted && !b.is_empty() {
         let _ = writeln!(
@@ -279,8 +320,9 @@ fn render_chrome_text(ui: &UiNode, out: &mut String) {
         );
         return;
     }
+    let has_own_text = ui.raw_attrs.get("has_own_text").map(String::as_str) == Some("1");
     if !ui.is_pixel_backed()
-        && ui.children.is_empty()
+        && (ui.children.is_empty() || has_own_text)
         && let Some(txt) = ui.display_text()
         && !b.is_empty()
     {

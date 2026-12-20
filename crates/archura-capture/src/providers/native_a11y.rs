@@ -534,6 +534,11 @@ pub mod linux_atspi {
             {
                 node.name = Some(name);
             }
+            if let Ok(desc) = proxy.description().await
+                && !desc.trim().is_empty()
+            {
+                node.raw_attrs.insert("a11y_desc".into(), desc);
+            }
             if has_text
                 && let Some((txt, text_style)) = read_text_and_style(conn, proxy).await
             {
@@ -547,9 +552,24 @@ pub mod linux_atspi {
                 node.raw_attrs.insert("archura_spinbutton".into(), "1".into());
             } else if atspi_role == AtspiRole::ComboBox {
                 node.raw_attrs.insert("archura_combobox".into(), "1".into());
+            } else if atspi_role == AtspiRole::ScrollBar {
+                node.raw_attrs.insert("archura_scrollbar".into(), "1".into());
+            } else if atspi_role == AtspiRole::ToggleButton {
+                node.raw_attrs.insert("archura_toggle".into(), "1".into());
             }
+            let is_icon_only_name = node
+                .name
+                .as_deref()
+                .map(|s| {
+                    let t = s.trim();
+                    t.is_empty()
+                        || t.eq_ignore_ascii_case("menu")
+                        || t.ends_with("-symbolic")
+                })
+                .unwrap_or(true);
             if role == Role::Button
                 && node.text.is_none()
+                && is_icon_only_name
                 && bounds.width > 8.0
                 && bounds.height > 8.0
                 && bounds.width <= 54.0
@@ -694,7 +714,7 @@ pub mod linux_atspi {
             }
             AtspiRole::CheckBox => Role::Checkbox,
             AtspiRole::RadioButton => Role::Radio,
-            AtspiRole::Slider => Role::Slider,
+            AtspiRole::Slider | AtspiRole::ScrollBar => Role::Slider,
             AtspiRole::ProgressBar => Role::ProgressBar,
             AtspiRole::PageTabList => Role::TabList,
             AtspiRole::PageTab => Role::Tab,
