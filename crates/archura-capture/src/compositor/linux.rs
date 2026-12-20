@@ -110,11 +110,19 @@ async fn query_kwin_stack() -> anyhow::Result<Vec<WindowTarget>> {
     let script_body = format!(
         r#"
 var active = workspace.activeWindow;
+var curDesk = workspace.currentDesktop;
 var list = workspace.stackingOrder || [];
 var out = [];
 for (var i = 0; i < list.length; i++) {{
   var w = list[i];
   if (!w || w.minimized || !w.normalWindow) continue;
+  if (!w.onAllDesktops && curDesk && w.desktops && w.desktops.length > 0) {{
+    var onCur = false;
+    for (var d = 0; d < w.desktops.length; d++) {{
+      if (w.desktops[d] === curDesk) {{ onCur = true; break; }}
+    }}
+    if (!onCur) continue;
+  }}
   var fg = w.frameGeometry || {{ x: w.x || 0, y: w.y || 0, width: w.width || 0, height: w.height || 0 }};
   var cg = w.clientGeometry || fg;
   out.push({{

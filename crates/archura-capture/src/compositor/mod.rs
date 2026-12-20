@@ -115,6 +115,89 @@ pub fn query_active_window() -> Option<WindowTarget> {
         .find(|w| !w.is_desktop_shell() && !w.effective_rect().is_empty())
 }
 
+/// Returns all visible non-shell windows intersecting `region`, ordered **bottom-to-top**
+/// (exact compositor paint order). Uses a lightweight coverage grid (accounting for KDE rounded
+/// corners) so windows completely occluded by one or more higher windows are skipped.
+pub fn visible_windows_in_region(region: Rect) -> Vec<WindowTarget> {
+    let stack = query_window_stack();
+    prune_occluded_windows(region, stack)
+}
+
+fn prune_occluded_windows(region: Rect, stack: Vec<WindowTarget>) -> Vec<WindowTarget> {
+    if region.is_empty() {
+        return Vec::new();
+    }
+    const GW: usize = 160;
+    const GH: usize = 90;
+    let cw = region.width / GW as f32;
+    let ch = region.height / GH as f32;
+    let mut covered = vec![false; GW * GH];
+    let mut kept_top_down: Vec<WindowTarget> = Vec::new();
+
+    for win in stack.into_iter().rev() {
+        if win.is_desktop_shell() {
+            continue;
+        }
+        let frame = if !win.frame_rect.is_empty() {
+            win.frame_rect
+        } else {
+            win.effective_rect()
+        };
+        let Some(inter) = frame.intersection(region) else {
+            continue;
+        };
+        if inter.width < 2.0 || inter.height < 2.0 {
+            continue;
+        }
+
+        let x0 = (((inter.x - region.x) / cw).floor().max(0.0) as usize).min(GW.saturating_sub(1));
+        let y0 = (((inter.y - region.y) / ch).floor().max(0.0) as usize).min(GH.saturating_sub(1));
+        let x1 = (((inter.right() - region.x) / cw).ceil().max(0.0) as usize).min(GW);
+        let y1 = (((inter.bottom() - region.y) / ch).ceil().max(0.0) as usize).min(GH);
+
+        let mut any_visible = false;
+        'scan: for gy in y0..y1 {
+            let row = gy * GW;
+            for gx in x0..x1 {
+                if !covered[row + gx] {
+                    any_visible = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !any_visible {
+            continue;
+        }
+
+        // Conservatively mark ONLY cells strictly inside this window's frame_rect (ceil left/top,
+        // floor right/bottom), and for maximized full-region windows mark all covered cells.
+        let fills_region = inter.x <= region.x + 1.0
+            && inter.y <= region.y + 1.0
+            && inter.right() >= region.right() - 1.0
+            && inter.bottom() >= region.bottom() - 1.0;
+        let (mx0, my0, mx1, my1) = if fills_region {
+            (0, 0, GW, GH)
+        } else {
+            (
+                (((inter.x - region.x) / cw).ceil().max(0.0) as usize).min(GW),
+                (((inter.y - region.y) / ch).ceil().max(0.0) as usize).min(GH),
+                (((inter.right() - region.x) / cw).floor().max(0.0) as usize).min(GW),
+                (((inter.bottom() - region.y) / ch).floor().max(0.0) as usize).min(GH),
+            )
+        };
+        for gy in my0..my1 {
+            let row = gy * GW;
+            for gx in mx0..mx1 {
+                covered[row + gx] = true;
+            }
+        }
+        kept_top_down.push(win);
+    }
+
+    kept_top_down.reverse();
+    kept_top_down
+}
+
 /// Finds the top-most window overlapping the majority of `region` (in screen logical coords).
 pub fn window_at_region(region: Rect) -> Option<WindowTarget> {
     let stack = query_window_stack();
@@ -203,5 +286,39 @@ mod tests {
         assert!(!mk("systemsettings").is_terminal());
         assert!(!mk("obs-studio").is_terminal());
         assert!(!mk("rustrover").is_terminal());
+    }
+
+    #[test]
+    fn occlusion_prunes_hidden_maximized_window_but_keeps_visible_split() {
+        let screen = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+        let mk_win = |cls: &str, r: Rect, z: usize| WindowTarget {
+            pid: Some(z as u32 + 1),
+            app_class: cls.into(),
+            title: cls.into(),
+            frame_rect: r,
+            client_rect: r,
+            active: false,
+            z_index: z,
+        };
+        let stack = vec![
+            mk_win("discord", screen, 0),
+            mk_win("inkscape", screen, 1), // fully covers discord
+            mk_win("kitty", Rect::new(0.0, 0.0, 1280.0, 1440.0), 2), // covers left half only
+            mk_win("wave", Rect::new(2078.0, 621.0, 281.0, 150.0), 3),
+        ];
+        let vis = prune_occluded_windows(screen, stack);
+        let names: Vec<&str> = vis.iter().map(|w| w.app_class.as_str()).collect();
+        // discord is fully covered by maximized inkscape
+        assert_eq!(names, vec!["inkscape", "kitty", "wave"]);
+
+        // Now test strictly interior hidden window (no rounded-corner overlap)
+        let stack2 = vec![
+            mk_win("hidden_mid", Rect::new(200.0, 200.0, 800.0, 600.0), 0),
+            mk_win("inkscape", screen, 1),
+            mk_win("kitty", Rect::new(0.0, 0.0, 1280.0, 1440.0), 2),
+        ];
+        let vis2 = prune_occluded_windows(screen, stack2);
+        let names2: Vec<&str> = vis2.iter().map(|w| w.app_class.as_str()).collect();
+        assert_eq!(names2, vec!["inkscape", "kitty"]);
     }
 }

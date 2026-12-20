@@ -282,6 +282,19 @@ fn emit_vector_node(
             .map(|cid| format!(r#" clip-path="url(#{cid})""#))
             .unwrap_or_default();
 
+        // Multi-window composite layer: wrap each window (and its background + DOM) in a clipped <g>
+        // so Inkscape/browsers keep every window neatly grouped and strictly clipped to its rect!
+        if ui.raw_attrs.get("composite_window").map(String::as_str) == Some("1")
+            && !ui.children.is_empty()
+        {
+            let _ = writeln!(out, r#"    <g id="{id}"{node_clip_attr}>"#);
+            for child in &ui.children {
+                emit_vector_node(child, doc, false, stack_rewrites, defs, out);
+            }
+            let _ = writeln!(out, "    </g>");
+            return;
+        }
+
         if ui.states.redacted {
             let _ = writeln!(
                 out,

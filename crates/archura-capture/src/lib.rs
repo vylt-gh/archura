@@ -166,29 +166,431 @@ fn capture_region(
         };
         pixels::crop_image_rect(&desktop, region, 1.0)
     };
-    let target = compositor::window_at_region(region);
 
-    let crop_in_window = target.as_ref().and_then(|win| {
+    let visible_wins = compositor::visible_windows_in_region(region);
+
+    // Fast path: region lies strictly inside ONE single window's client area (no other visible
+    // windows, no KDE titlebars/borders/panel/wallpaper exposed).
+    if visible_wins.len() == 1 {
+        let win = &visible_wins[0];
         let wr = win.effective_rect();
-        let x1 = (region.x - wr.x).max(0.0);
-        let y1 = (region.y - wr.y).max(0.0);
-        let x2 = (region.right() - wr.x).min(wr.width.max(1.0));
-        let y2 = (region.bottom() - wr.y).min(wr.height.max(1.0));
-        let cw = x2 - x1;
-        let ch = y2 - y1;
-        if cw > 0.5 && ch > 0.5 {
-            Some(Rect::new(x1, y1, cw, ch))
-        } else {
-            None
+        let fully_inside_client = region.x >= wr.x - 1.0
+            && region.y >= wr.y - 1.0
+            && region.right() <= wr.right() + 1.0
+            && region.bottom() <= wr.bottom() + 1.0;
+        if fully_inside_client {
+            let x1 = (region.x - wr.x).max(0.0);
+            let y1 = (region.y - wr.y).max(0.0);
+            let x2 = (region.right() - wr.x).min(wr.width.max(1.0));
+            let y2 = (region.bottom() - wr.y).min(wr.height.max(1.0));
+            let crop_in_window = if x2 - x1 > 0.5 && y2 - y1 > 0.5 {
+                Some(Rect::new(x1, y1, x2 - x1, y2 - y1))
+            } else {
+                None
+            };
+            return capture_target_window(
+                Some(win.clone()),
+                CaptureMode::Region,
+                crop_in_window,
+                Some(region_img),
+            );
         }
-    });
+    }
 
-    capture_target_window(
-        target,
-        CaptureMode::Region,
-        crop_in_window,
-        Some(region_img),
-    )
+    // Multi-window / desktop / KDE-decorated region: compose the FULL `region.width × region.height`
+    // scene bottom-to-top with exact desktop/panel/titlebar pixels + every visible window's DOM!
+    capture_composite_region(region, region_img, &visible_wins)
+}
+
+/// Composites a multi-window (or decorated / full-screen) region into a single exact-size
+/// `ArchuraDoc` preserving:
+/// - Exact wallpaper, KDE top/bottom panels, Breeze titlebars, borders, and drop shadows
+/// - Every visible window in bottom-to-top compositor `z_index` order
+/// - Full DOM extraction (Browser Bridge / CDP / BiDi / Terminal / AT-SPI2) per window,
+///   strictly clipped to each window's client rect (leaving KDE decorations pixel-exact!).
+fn capture_composite_region(
+    region: Rect,
+    region_img: RgbaImage,
+    visible_wins: &[WindowTarget],
+) -> Result<ArchuraDoc> {
+    use base64::Engine as _;
+
+    let rw = region.width.max(1.0);
+    let rh = region.height.max(1.0);
+    let img_w = region_img.width() as f32;
+    let img_h = region_img.height() as f32;
+    let sx = if rw > 1.0 { img_w / rw } else { 1.0 };
+    let sy = if rh > 1.0 { img_h / rh } else { 1.0 };
+
+    let mut root = UiNode::new("root", Role::Window, Rect::new(0.0, 0.0, rw, rh));
+    root.name = Some(format!("Composite ({} windows)", visible_wins.len()));
+    root.style.bg_color = Some(archura_core::Color::rgb(20, 21, 27));
+
+    let mut assets = std::collections::BTreeMap::new();
+    let mut notes = Vec::new();
+    let mut combined_font_css = String::new();
+    let mut html_layers = String::new();
+    let mut dom_window_count = 0usize;
+    let mut single_dom_source: Option<DomSource> = None;
+
+    // Layer 0: exact lossless desktop + panels + shadows + decorations background
+    let preview_png = pixels::encode_png_fast(&region_img)?;
+    let preview_b64 = base64::engine::general_purpose::STANDARD.encode(&preview_png);
+    assets.insert(archura_core::PREVIEW_ASSET_ID.to_string(), preview_png);
+    let mut bg_node = UiNode::new("desktop-bg", Role::Image, Rect::new(0.0, 0.0, rw, rh));
+    bg_node.source = ContentSource::HybridImage {
+        asset_id: archura_core::PREVIEW_ASSET_ID.to_string(),
+    };
+    bg_node.raw_attrs.insert("object_fit".into(), "fill".into());
+    root.children.push(bg_node);
+    html_layers.push_str(&format!(
+        "<img src=\"data:image/png;base64,{preview_b64}\" style=\"position:absolute;left:0;top:0;width:{rw:.1}px;height:{rh:.1}px;display:block;pointer-events:none;\"/>"
+    ));
+
+    let crop_from_region = |local_r: Rect| -> RgbaImage {
+        pixels::crop_image_rect(
+            &region_img,
+            Rect::new(
+                local_r.x * sx,
+                local_r.y * sy,
+                local_r.width * sx,
+                local_r.height * sy,
+            ),
+            1.0,
+        )
+    };
+
+    let esc_srcdoc = |s: &str| -> String {
+        s.replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+
+    for (idx, win) in visible_wins.iter().enumerate() {
+        let client_screen = win.effective_rect();
+        let frame_screen = if !win.frame_rect.is_empty() {
+            win.frame_rect
+        } else {
+            client_screen
+        };
+        let Some(frame_inter) = frame_screen.intersection(region) else {
+            continue;
+        };
+        let client_inter_opt = client_screen.intersection(region);
+
+        // Emit lossless KDE decoration frame strips (titlebar + borders strictly outside client_rect)
+        // above lower windows so overlapping titlebars paint cleanly in exact z-order!
+        let frame_strips: Vec<(&str, Rect)> = match client_inter_opt {
+            Some(ci) => {
+                let mut v = Vec::new();
+                if ci.y > frame_inter.y + 0.5 {
+                    v.push((
+                        "top",
+                        Rect::new(frame_inter.x, frame_inter.y, frame_inter.width, ci.y - frame_inter.y),
+                    ));
+                }
+                if frame_inter.bottom() > ci.bottom() + 0.5 {
+                    v.push((
+                        "bot",
+                        Rect::new(
+                            frame_inter.x,
+                            ci.bottom(),
+                            frame_inter.width,
+                            frame_inter.bottom() - ci.bottom(),
+                        ),
+                    ));
+                }
+                if ci.x > frame_inter.x + 0.5 {
+                    v.push(("left", Rect::new(frame_inter.x, ci.y, ci.x - frame_inter.x, ci.height)));
+                }
+                if frame_inter.right() > ci.right() + 0.5 {
+                    v.push((
+                        "right",
+                        Rect::new(ci.right(), ci.y, frame_inter.right() - ci.right(), ci.height),
+                    ));
+                }
+                v
+            }
+            None => vec![("full", frame_inter)],
+        };
+
+        for (sname, sr) in frame_strips {
+            let local_sr = sr.translate(-region.x, -region.y);
+            let strip_img = crop_from_region(local_sr);
+            if let Ok(png) = pixels::encode_png_fast(&strip_img) {
+                let aid = format!("w{idx}-frame-{sname}");
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                assets.insert(aid.clone(), png);
+                let mut fn_node = UiNode::new(aid.clone(), Role::Image, local_sr);
+                fn_node.source = ContentSource::HybridImage { asset_id: aid };
+                fn_node.raw_attrs.insert("object_fit".into(), "fill".into());
+                root.children.push(fn_node);
+                html_layers.push_str(&format!(
+                    "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;pointer-events:none;\"/>",
+                    local_sr.x, local_sr.y, local_sr.width, local_sr.height
+                ));
+            }
+        }
+
+        let Some(client_inter) = client_inter_opt else {
+            continue;
+        };
+        let local_client = client_inter.translate(-region.x, -region.y);
+        let crop_in_win = client_inter.translate(-client_screen.x, -client_screen.y);
+        let win_px = crop_from_region(local_client);
+
+        let dom_hit = providers::default_providers().into_iter().find_map(|p| {
+            if !p.can_handle(win) {
+                return None;
+            }
+            match p.capture(win, Some(crop_in_win)) {
+                Ok(Some(res)) => {
+                    tracing::info!(
+                        "composite: captured `{}` via `{}`",
+                        win.app_class,
+                        p.name()
+                    );
+                    Some((p.name().to_string(), res))
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::debug!("composite: provider `{}` failed for `{}`: {err}", p.name(), win.app_class);
+                    None
+                }
+            }
+        });
+
+        let Some((prov_name, mut res)) = dom_hit else {
+            // Opaque window without DOM: paint its exact client pixels so it properly occludes lower windows
+            if let Ok(png) = pixels::encode_png_fast(&win_px) {
+                let aid = format!("w{idx}-pixels");
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                assets.insert(aid.clone(), png);
+                let mut px_node = UiNode::new(aid.clone(), Role::Image, local_client);
+                px_node.name = Some(win.title.clone());
+                px_node.source = ContentSource::HybridImage { asset_id: aid };
+                px_node.raw_attrs.insert("object_fit".into(), "fill".into());
+                root.children.push(px_node);
+                html_layers.push_str(&format!(
+                    "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;pointer-events:none;\"/>",
+                    local_client.x, local_client.y, local_client.width, local_client.height
+                ));
+            }
+            continue;
+        };
+
+        dom_window_count += 1;
+        single_dom_source = Some(res.dom_source.clone());
+        let prefix = format!("w{idx}-");
+
+        if res.needs_pixel_enrichment {
+            // Tier 2B (AT-SPI2): pre-crop to `crop_in_win` before pixel enrichment so coordinates align 1:1
+            let mut pre_root = res.root;
+            let rx = pre_root.bounds.x + crop_in_win.x;
+            let ry = pre_root.bounds.y + crop_in_win.y;
+            let mut temp_doc = ArchuraDoc::new(
+                CaptureManifest {
+                    format_version: FORMAT_VERSION.into(),
+                    captured_at: Utc::now(),
+                    os: std::env::consts::OS.into(),
+                    backend: prov_name.clone(),
+                    dom_source: res.dom_source.clone(),
+                    app_name: win.app_class.clone(),
+                    window_title: win.title.clone(),
+                    original_width: pre_root.bounds.width.max(1.0),
+                    original_height: pre_root.bounds.height.max(1.0),
+                    scale_factor: res.scale_factor,
+                    capture_mode: CaptureMode::Region,
+                    crop_rect: Some(crop_in_win),
+                    notes: vec![],
+                },
+                pre_root,
+            );
+            temp_doc.crop_tree_to_rect(Rect::new(rx, ry, crop_in_win.width, crop_in_win.height));
+            pre_root = temp_doc.root;
+
+            let (mut merged_root, mut merged_assets, merge_notes, _, _) =
+                hybrid::merge_tree_with_pixels(Some(pre_root), Some(&win_px), res.scale_factor, &win.app_class);
+            notes.extend(merge_notes);
+
+            let mut win_group = UiNode::new(format!("win-{idx}"), Role::Panel, local_client);
+            win_group.name = Some(win.title.clone());
+            win_group.raw_attrs.insert("composite_window".into(), "1".into());
+            win_group.raw_attrs.insert(
+                "clip_bounds".into(),
+                format!(
+                    "{:.1},{:.1},{:.1},{:.1}",
+                    local_client.x, local_client.y, local_client.width, local_client.height
+                ),
+            );
+
+            // Insert cleaned `__chrome__` background inside this window's group first
+            if let Some(chrome_png) = merged_assets.remove(archura_core::CHROME_ASSET_ID) {
+                let caid = format!("{prefix}chrome");
+                assets.insert(caid.clone(), chrome_png);
+                let mut cnode = UiNode::new(caid.clone(), Role::Image, local_client);
+                cnode.source = ContentSource::HybridImage { asset_id: caid };
+                cnode.raw_attrs.insert("object_fit".into(), "fill".into());
+                win_group.children.push(cnode);
+            }
+            for (aid, bytes) in merged_assets {
+                if aid != archura_core::PREVIEW_ASSET_ID {
+                    assets.insert(format!("{prefix}{aid}"), bytes);
+                }
+            }
+            remap_composite_subtree(
+                &mut merged_root,
+                &prefix,
+                local_client.x,
+                local_client.y,
+            );
+            win_group.children.extend(merged_root.children);
+            root.children.push(win_group);
+
+            // HTML: native desktop app window pixels preserve exact toolkit rendering & occlude lower windows
+            if let Ok(png) = pixels::encode_png_fast(&win_px) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                html_layers.push_str(&format!(
+                    "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;pointer-events:none;\"/>",
+                    local_client.x, local_client.y, local_client.width, local_client.height
+                ));
+            }
+            continue;
+        }
+
+        // Tier 1 (Browser Bridge / CDP / BiDi) or Tier 2A (Terminal)
+        composite_browser_chrome_strips(&mut res, &win_px, Some(win), Some(crop_in_win), &win.app_class);
+        if let Some(ref fcss) = res.font_face_css
+            && !fcss.trim().is_empty()
+        {
+            combined_font_css.push_str(fcss);
+            combined_font_css.push('\n');
+        }
+        for (aid, bytes) in std::mem::take(&mut res.assets) {
+            if aid != archura_core::PREVIEW_ASSET_ID {
+                assets.insert(format!("{prefix}{aid}"), bytes);
+            }
+        }
+
+        let mut win_group = UiNode::new(format!("win-{idx}"), Role::Panel, local_client);
+        win_group.name = Some(win.title.clone());
+        win_group.raw_attrs.insert("composite_window".into(), "1".into());
+        win_group.raw_attrs.insert(
+            "clip_bounds".into(),
+            format!(
+                "{:.1},{:.1},{:.1},{:.1}",
+                local_client.x, local_client.y, local_client.width, local_client.height
+            ),
+        );
+
+        let win_bg = res
+            .root
+            .style
+            .bg_color
+            .unwrap_or(archura_core::Color::rgb(255, 255, 255));
+        let mut bg_rect = UiNode::new(format!("{prefix}bg"), Role::Panel, local_client);
+        bg_rect.style.bg_color = Some(win_bg);
+        win_group.children.push(bg_rect);
+
+        remap_composite_subtree(&mut res.root, &prefix, local_client.x, local_client.y);
+        win_group.children.extend(res.root.children);
+        root.children.push(win_group);
+
+        if let Some(ref whtml) = res.dom_html {
+            let escaped = esc_srcdoc(whtml);
+            html_layers.push_str(&format!(
+                "<iframe sandbox=\"allow-same-origin\" scrolling=\"no\" srcdoc=\"{escaped}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;border:0;margin:0;padding:0;overflow:hidden;background:{};\"></iframe>",
+                local_client.x,
+                local_client.y,
+                local_client.width,
+                local_client.height,
+                win_bg.to_css()
+            ));
+        } else if let Ok(png) = pixels::encode_png_fast(&win_px) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+            html_layers.push_str(&format!(
+                "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;pointer-events:none;\"/>",
+                local_client.x, local_client.y, local_client.width, local_client.height
+            ));
+        }
+    }
+
+    let composite_html = format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/>\n<title>Archura Capture</title>\n<style>\nhtml, body {{ margin: 0; padding: 0; overflow: hidden; background: #14151b; }}\n.archura-scene {{ position: relative; width: {rw:.1}px; height: {rh:.1}px; overflow: hidden; }}\n</style>\n</head>\n<body>\n<div class=\"archura-scene\">{html_layers}</div>\n</body>\n</html>\n"
+    );
+
+    let dom_source = if dom_window_count == 1
+        && let Some(src) = single_dom_source
+    {
+        src
+    } else if dom_window_count > 1 {
+        DomSource::Accessibility {
+            backend: format!("Composite ({dom_window_count} windows)"),
+        }
+    } else {
+        DomSource::PixelsOnly
+    };
+
+    let mut doc = ArchuraDoc::new(
+        CaptureManifest {
+            format_version: FORMAT_VERSION.into(),
+            captured_at: Utc::now(),
+            os: std::env::consts::OS.into(),
+            backend: "composite".into(),
+            dom_source,
+            app_name: "Desktop".into(),
+            window_title: format!("Region ({} windows)", visible_wins.len()),
+            original_width: rw,
+            original_height: rh,
+            scale_factor: sx.max(sy).max(1.0),
+            capture_mode: CaptureMode::Region,
+            crop_rect: Some(region),
+            notes,
+        },
+        root,
+    );
+    doc.dom_html = Some(composite_html);
+    if !combined_font_css.trim().is_empty() {
+        doc.font_face_css = Some(combined_font_css);
+    }
+    doc.assets = assets;
+    Ok(doc)
+}
+
+fn remap_composite_subtree(node: &mut UiNode, prefix: &str, dx: f32, dy: f32) {
+    node.id = format!("{prefix}{}", node.id);
+    if let Some(ref mut dom_id) = node.dom_id {
+        *dom_id = format!("{prefix}{dom_id}");
+    }
+    node.bounds = node.bounds.translate(dx, dy);
+    if let Some(cb) = node.raw_attrs.get("clip_bounds").cloned() {
+        let nums: Vec<f32> = cb.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if nums.len() == 4 {
+            node.raw_attrs.insert(
+                "clip_bounds".into(),
+                format!(
+                    "{:.1},{:.1},{:.1},{:.1}",
+                    nums[0] + dx,
+                    nums[1] + dy,
+                    nums[2],
+                    nums[3]
+                ),
+            );
+        }
+    }
+    match node.source {
+        ContentSource::HybridImage { ref mut asset_id }
+        | ContentSource::PixelFallback { ref mut asset_id } => {
+            if asset_id != archura_core::PREVIEW_ASSET_ID {
+                *asset_id = format!("{prefix}{asset_id}");
+            }
+        }
+        ContentSource::Semantic => {}
+    }
+    for ch in &mut node.children {
+        remap_composite_subtree(ch, prefix, dx, dy);
+    }
 }
 
 fn capture_target_window(
