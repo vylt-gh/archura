@@ -97,6 +97,19 @@ fn collect_rounded_image_clips(
             rx,
         ));
     }
+    if let Some(cb) = ui.raw_attrs.get("clip_bounds") {
+        let nums: Vec<f32> = cb.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if nums.len() == 4 && nums[2] > 0.5 && nums[3] > 0.5 {
+            out.push((
+                format!("txt-clip-{}", escape_xml(&ui.id)),
+                nums[0],
+                nums[1],
+                nums[2],
+                nums[3],
+                0.0,
+            ));
+        }
+    }
     for c in &ui.children {
         collect_rounded_image_clips(c, doc, out);
     }
@@ -293,13 +306,16 @@ fn emit_text_element(
         .get("font_variation_settings")
         .filter(|s| !s.is_empty() && *s != "normal")
         .map(|s| {
-            // In Pango/Inkscape, setting font-variation-settings without 'wght' resets the weight axis
-            // to 400; append "wght" {fw} so variable fonts keep their exact captured font-weight!
-            let full = if !s.contains("wght") && fw != 400 {
-                format!(r#"{s}, "wght" {fw}"#)
-            } else {
-                s.clone()
-            };
+            // Normalize to single-quoted axis tags and explicitly preserve `wght` and CSS
+            // `font-optical-sizing: auto` (`opsz = font_size`) so Pango/Inkscape matches
+            // Chromium's exact variable-font width & weight (e.g. YouTube Marquee `wdth 25, wght 600, opsz 20`)!
+            let mut full = s.replace('"', "'");
+            if !full.contains("wght") && fw != 400 {
+                full.push_str(&format!(", 'wght' {fw}"));
+            }
+            if !full.contains("opsz") {
+                full.push_str(&format!(", 'opsz' {fs:.1}"));
+            }
             format!(r#" style="font-variation-settings:{};""#, escape_xml(&full))
         })
         .unwrap_or_default();
@@ -308,6 +324,12 @@ fn emit_text_element(
         TextAlign::Center => ("middle", b.x + b.width * 0.5),
         TextAlign::Right => ("end", b.right() - 2.0),
         TextAlign::Left => ("start", b.x + if matches!(ui.role, Role::Button | Role::Input) { 6.0 } else { 0.0 }),
+    };
+
+    let clip_attr = if ui.raw_attrs.contains_key("clip_bounds") {
+        format!(r#" clip-path="url(#txt-clip-{id})""#)
+    } else {
+        String::new()
     };
 
     let lines: Vec<&str> = txt.lines().collect();
@@ -319,7 +341,7 @@ fn emit_text_element(
         let baseline_y = b.y + vpad + (line_box * ascender_ratio).floor();
         let _ = writeln!(
             out,
-            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}>{}</text>"#,
+            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{}</text>"#,
             escape_xml(txt)
         );
     } else {
@@ -327,7 +349,7 @@ fn emit_text_element(
         let start_y = b.y + (fs * ascender_ratio);
         let _ = write!(
             out,
-            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{start_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}>"#
+            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{start_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>"#
         );
         for (idx, line) in lines.iter().enumerate() {
             let dy = if idx == 0 { 0.0 } else { line_h };

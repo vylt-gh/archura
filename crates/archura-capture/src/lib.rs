@@ -532,6 +532,14 @@ fn append_chrome_strip(
                     leaf.style.bg_color = None;
                     leaf.style.border_color = None;
                     leaf.style.border_width = 0.0;
+                    // Clip long tab/URL titles strictly to their chrome box in SVG so they never spill onto the webpage!
+                    leaf.raw_attrs.insert(
+                        "clip_bounds".into(),
+                        format!(
+                            "{:.1},{:.1},{:.1},{:.1}",
+                            leaf.bounds.x, leaf.bounds.y, leaf.bounds.width, leaf.bounds.height
+                        ),
+                    );
                     let fg = leaf
                         .style
                         .fg_color
@@ -608,21 +616,44 @@ fn collect_a11y_chrome_leaves(
             archura_core::Role::Tab
                 | archura_core::Role::Input
                 | archura_core::Role::Text
-                | archura_core::Role::Button
                 | archura_core::Role::MenuItem
         )
         && node.display_text().is_some()
         && b.height <= 64.0
     {
-        let mut leaf = node.clone();
-        leaf.children.clear();
-        leaf.bounds = Rect::new(
-            rel_x.max(0.0),
-            rel_y.max(0.0),
-            (rel_x + b.width).min(strip_w) - rel_x.max(0.0),
-            (rel_y + b.height).min(strip_h) - rel_y.max(0.0),
-        );
-        if leaf.bounds.width > 4.0 && leaf.bounds.height > 4.0 {
+        // For address bar entries, only emit if we have real typed/URL text (not just the placeholder label)
+        if node.role == archura_core::Role::Input && node.text.is_none() {
+            return;
+        }
+        let mut x1 = rel_x;
+        let mut x2 = rel_x + b.width;
+        // For browser tabs (vertical or horizontal), preserve the left ~34px favicon untouched
+        // and stop before any visible right-side Close button!
+        if node.role == archura_core::Role::Tab && b.width > 72.0 {
+            x1 += 34.0;
+            let mut right_limit = x2 - 8.0;
+            for ch in &node.children {
+                if ch.role == archura_core::Role::Button && !ch.bounds.is_empty() && ch.bounds.width > 4.0 {
+                    let ch_left = ch.bounds.x - origin_x;
+                    if ch_left > x1 + 12.0 && ch_left < right_limit {
+                        right_limit = ch_left - 4.0;
+                    }
+                }
+            }
+            x2 = right_limit;
+        }
+        let cx1 = x1.max(0.0);
+        let cy1 = rel_y.max(0.0);
+        let cx2 = x2.min(strip_w);
+        let cy2 = (rel_y + b.height).min(strip_h);
+        if cx2 - cx1 > 6.0 && cy2 - cy1 > 6.0 {
+            let mut leaf = node.clone();
+            leaf.children.clear();
+            leaf.bounds = Rect::new(cx1, cy1, cx2 - cx1, cy2 - cy1);
+            leaf.style.text_align = archura_core::TextAlign::Left;
+            if node.role == archura_core::Role::Tab {
+                leaf.style.font_size = 12.5;
+            }
             out.push(leaf);
         }
         return;

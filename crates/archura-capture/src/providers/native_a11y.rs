@@ -330,6 +330,7 @@ pub mod linux_atspi {
                 .get_text(0, count.min(16_384))
                 .await
                 .ok()
+                .map(|s| s.replace('\u{FFFC}', ""))
                 .filter(|s| !s.trim().is_empty())
         } else {
             None

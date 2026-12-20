@@ -356,7 +356,7 @@ mod tests {
         let svg = svg::render_svg(&doc);
         assert!(svg.contains(r##"fill="#ffffff" fill-opacity="0.102""##));
         assert!(!svg.contains("#ffffff1a"), "SVG 1.1 must never emit 8-digit hex colors");
-        assert!(svg.contains("font-variation-settings:&quot;wdth&quot; 25, &quot;wght&quot; 600;"));
+        assert!(svg.contains("font-variation-settings:&#39;wdth&#39; 25, &#39;wght&#39; 600, &#39;opsz&#39; 14.0;"));
         assert!(svg.contains(r#"clipPath id="archura-viewport""#));
         assert!(svg.contains(r#"clipPath id="img-clip-avatar""#));
         assert!(svg.contains(r#"rx="20.0" ry="20.0""#));
