@@ -483,12 +483,36 @@ impl Color {
                     let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
                     Some(Color::rgb(r * 17, g * 17, b * 17))
                 }
+                4 => {
+                    let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+                    let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+                    let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+                    let a = u8::from_str_radix(&hex[3..4], 16).ok()?;
+                    Some(Color::rgba(r * 17, g * 17, b * 17, a * 17))
+                }
                 _ => None,
             };
         }
-        if let Some(inner) = s
+        let lower = s.to_ascii_lowercase();
+        match lower.as_str() {
+            "transparent" => return Some(Color::rgba(0, 0, 0, 0)),
+            "black" => return Some(Color::rgb(0, 0, 0)),
+            "white" => return Some(Color::rgb(255, 255, 255)),
+            "red" => return Some(Color::rgb(255, 0, 0)),
+            "green" => return Some(Color::rgb(0, 128, 0)),
+            "lime" => return Some(Color::rgb(0, 255, 0)),
+            "blue" => return Some(Color::rgb(0, 0, 255)),
+            "yellow" => return Some(Color::rgb(255, 255, 0)),
+            "cyan" | "aqua" => return Some(Color::rgb(0, 255, 255)),
+            "magenta" | "fuchsia" => return Some(Color::rgb(255, 0, 255)),
+            "gray" | "grey" => return Some(Color::rgb(128, 128, 128)),
+            "silver" => return Some(Color::rgb(192, 192, 192)),
+            "orange" => return Some(Color::rgb(255, 165, 0)),
+            _ => {}
+        }
+        if let Some(inner) = lower
             .strip_prefix("rgba(")
-            .or_else(|| s.strip_prefix("rgb("))
+            .or_else(|| lower.strip_prefix("rgb("))
             .and_then(|v| v.strip_suffix(')'))
         {
             let parts: Vec<&str> = inner
@@ -496,11 +520,47 @@ impl Color {
                 .filter(|p| !p.is_empty())
                 .collect();
             if parts.len() >= 3 {
-                let r = parts[0].parse::<f32>().ok()?.clamp(0.0, 255.0).round() as u8;
-                let g = parts[1].parse::<f32>().ok()?.clamp(0.0, 255.0).round() as u8;
-                let b = parts[2].parse::<f32>().ok()?.clamp(0.0, 255.0).round() as u8;
+                let parse_ch = |p: &str| -> Option<u8> {
+                    if let Some(pct) = p.strip_suffix('%') {
+                        Some((pct.parse::<f32>().ok()?.clamp(0.0, 100.0) * 2.55).round() as u8)
+                    } else {
+                        Some(p.parse::<f32>().ok()?.clamp(0.0, 255.0).round() as u8)
+                    }
+                };
+                let r = parse_ch(parts[0])?;
+                let g = parse_ch(parts[1])?;
+                let b = parse_ch(parts[2])?;
                 let a = if parts.len() >= 4 {
-                    let af = parts[3].parse::<f32>().ok()?.clamp(0.0, 1.0);
+                    let af = if let Some(pct) = parts[3].strip_suffix('%') {
+                        pct.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0
+                    } else {
+                        parts[3].parse::<f32>().ok()?.clamp(0.0, 1.0)
+                    };
+                    (af * 255.0).round() as u8
+                } else {
+                    255
+                };
+                return Some(Color::rgba(r, g, b, a));
+            }
+        }
+        if let Some(inner) = lower
+            .strip_prefix("color(srgb ")
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let parts: Vec<&str> = inner
+                .split(|c| c == '/' || c == ' ')
+                .filter(|p| !p.is_empty())
+                .collect();
+            if parts.len() >= 3 {
+                let r = (parts[0].parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g = (parts[1].parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b = (parts[2].parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let a = if parts.len() >= 4 {
+                    let af = if let Some(pct) = parts[3].strip_suffix('%') {
+                        pct.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0
+                    } else {
+                        parts[3].parse::<f32>().ok()?.clamp(0.0, 1.0)
+                    };
                     (af * 255.0).round() as u8
                 } else {
                     255

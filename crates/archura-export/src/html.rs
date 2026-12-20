@@ -26,28 +26,47 @@ pub fn render_html(doc: &ArchuraDoc) -> String {
         {
             let body_start = st_start + "<style>".len();
             let mut style_body = out[body_start..st_end].to_string();
-            if style_body.contains("@font-face")
+            let has_web_font_face = style_body.contains("@font-face");
+            if has_web_font_face
                 && (style_body.contains("http://") || style_body.contains("https://"))
             {
                 style_body = font_embed::inline_remaining_remote_font_urls(&style_body);
             }
-            if !embedded_font_css.trim().is_empty() && !style_body.contains("data:font/") {
-                style_body = format!("\n{embedded_font_css}{style_body}");
+            // Inject local OS @font-face rules even when web @font-face rules are already present
+            // (without duplicating the web rules that `style_body` already contains).
+            let inject_css = if has_web_font_face {
+                &embedded_fonts.local_css
+            } else {
+                &embedded_font_css
+            };
+            if !inject_css.trim().is_empty() {
+                style_body = format!("\n{inject_css}{style_body}");
             }
             out.replace_range(body_start..st_end, &style_body);
         }
         // Rewrite generic-only CSS font-family stacks so standalone HTML picks the embedded OS font
+        // (matching `dom_snapshot.js`'s `escapeAttr` which leaves `'` unescaped, as well as `escape_xml`).
         for (orig_stack, rewritten_stack) in &embedded_fonts.stack_rewrites {
-            let escaped_orig = escape_xml(orig_stack);
-            let escaped_new = escape_xml(rewritten_stack);
+            let escaped_xml_orig = escape_xml(orig_stack);
+            let escaped_xml_new = escape_xml(rewritten_stack);
+            let escaped_attr_orig = escape_html_attr(orig_stack);
+            let escaped_attr_new = escape_html_attr(rewritten_stack);
             out = out.replace(
-                &format!("font-family:{escaped_orig};"),
-                &format!("font-family:{escaped_new};"),
+                &format!("font-family:{escaped_attr_orig};"),
+                &format!("font-family:{escaped_attr_new};"),
             );
-            out = out.replace(
-                &format!("font-family:{orig_stack};"),
-                &format!("font-family:{rewritten_stack};"),
-            );
+            if escaped_xml_orig != escaped_attr_orig {
+                out = out.replace(
+                    &format!("font-family:{escaped_xml_orig};"),
+                    &format!("font-family:{escaped_xml_new};"),
+                );
+            }
+            if orig_stack != &escaped_attr_orig && orig_stack != &escaped_xml_orig {
+                out = out.replace(
+                    &format!("font-family:{orig_stack};"),
+                    &format!("font-family:{rewritten_stack};"),
+                );
+            }
         }
         return out;
     }
@@ -131,6 +150,13 @@ pub fn render_html(doc: &ArchuraDoc) -> String {
 </html>
 "##
     )
+}
+
+fn escape_html_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn format_css_font_stack(raw: &str) -> String {

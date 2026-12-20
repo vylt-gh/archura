@@ -239,8 +239,8 @@ fn collect_svg_defs(ui: &UiNode, doc: &ArchuraDoc, defs: &mut SvgDefs) {
         && let Some(aid) = ui.asset_id()
         && doc.get_asset(aid).is_some()
     {
-        let rx = ui.style.border_radius.clamp(0.0, b.width.min(b.height) * 0.5);
-        defs.register_clip(b.x, b.y, b.width, b.height, [rx; 4]);
+        let radii = parse_all_radii(ui, b.width, b.height);
+        defs.register_clip(b.x, b.y, b.width, b.height, radii);
     }
     if let Some((x, y, w, h, radii)) = parse_node_clip(ui) {
         defs.register_clip(x, y, w, h, radii);
@@ -291,19 +291,26 @@ fn emit_vector_node(
             return;
         }
 
-        // 1. Inline vector <svg> captured from webpage — preserve viewBox & fill and inline any remote <image href="https://...">
+        // 1. Inline vector <svg> captured from webpage — preserve viewBox, fill, stroke, opacity,
+        //    preserveAspectRatio, and inline any remote <image href="https://...">
         if let Some(ref svg_xml) = ui.inline_svg {
             let inlined_xml = inline_remote_svg_hrefs(svg_xml);
-            let (vb_attr, fill_attr, inner) = extract_svg_parts(&inlined_xml);
+            let (outer_attrs, has_opacity, inner) = extract_svg_parts(&inlined_xml);
+            let op_attr = if !has_opacity && ui.style.opacity < 0.99 {
+                format!(r#" opacity="{:.2}""#, ui.style.opacity)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                r#"    <svg id="{id}" data-role="Svg" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"{vb_attr}{fill_attr}{node_clip_attr} overflow="visible">{inner}</svg>"#,
+                r#"    <svg id="{id}" data-role="Svg" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"{outer_attrs}{op_attr}{node_clip_attr} overflow="visible">{inner}</svg>"#,
                 b.x, b.y, b.width, b.height
             );
             return;
         }
 
-        // 2. Raster image / canvas / icon asset (respecting CSS object-fit AND border-radius clipPath!)
+        // 2. Raster image / canvas / icon asset (respecting CSS object-fit, per-corner border-radius,
+        //    AND ancestor rounded clipPath!)
         if let Some(asset_id) = ui.asset_id()
             && let Some(png_bytes) = doc.get_asset(asset_id)
         {
@@ -313,19 +320,33 @@ fn emit_vector_node(
                 Some("fill") => "none",
                 _ => "xMidYMid meet",
             };
-            let img_clip_attr = if ui.style.border_radius > 0.5 {
-                let rx = ui.style.border_radius.clamp(0.0, b.width.min(b.height) * 0.5);
-                defs.lookup_clip(b.x, b.y, b.width, b.height, [rx; 4])
-                    .map(|cid| format!(r#" clip-path="url(#{cid})""#))
-                    .unwrap_or_default()
+            let self_clip_id = if ui.style.border_radius > 0.5 {
+                let radii = parse_all_radii(ui, b.width, b.height);
+                defs.lookup_clip(b.x, b.y, b.width, b.height, radii)
             } else {
-                node_clip_attr.clone()
+                None
             };
-            let _ = writeln!(
-                out,
-                r#"    <image id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" preserveAspectRatio="{par}"{img_clip_attr} href="data:image/png;base64,{b64}"/>"#,
-                b.x, b.y, b.width, b.height
-            );
+            if let Some(scid) = self_clip_id
+                && !node_clip_attr.is_empty()
+                && node_clip_id != Some(scid)
+            {
+                let _ = writeln!(out, "    <g{node_clip_attr}>");
+                let _ = writeln!(
+                    out,
+                    r#"    <image id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" preserveAspectRatio="{par}" clip-path="url(#{scid})" href="data:image/png;base64,{b64}"/>"#,
+                    b.x, b.y, b.width, b.height
+                );
+                let _ = writeln!(out, "    </g>");
+            } else {
+                let img_clip_attr = self_clip_id
+                    .map(|cid| format!(r#" clip-path="url(#{cid})""#))
+                    .unwrap_or_else(|| node_clip_attr.clone());
+                let _ = writeln!(
+                    out,
+                    r#"    <image id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" preserveAspectRatio="{par}"{img_clip_attr} href="data:image/png;base64,{b64}"/>"#,
+                    b.x, b.y, b.width, b.height
+                );
+            }
             return;
         }
 
@@ -376,7 +397,7 @@ fn emit_vector_node(
             } else {
                 0.0
             };
-            let rx = ui.style.border_radius.clamp(0.0, b.height * 0.5);
+            let rx = ui.style.border_radius.clamp(0.0, b.width.min(b.height) * 0.5);
             let op_attr = if ui.style.opacity < 0.99 {
                 format!(r#" opacity="{:.2}""#, ui.style.opacity)
             } else {
@@ -470,6 +491,23 @@ fn emit_vector_node(
                     for (side, bw_s, col_s) in side_borders {
                         let (sc, sop) = svg_color_and_opacity(col_s, "stroke-opacity");
                         let half = bw_s * 0.5;
+                        if has_rounding {
+                            let d = single_side_rounded_border_path(
+                                b.x + half,
+                                b.y + half,
+                                (b.width - bw_s).max(0.5),
+                                (b.height - bw_s).max(0.5),
+                                corner_radii,
+                                side,
+                            );
+                            if !d.is_empty() {
+                                let _ = writeln!(
+                                    out,
+                                    r#"    <path id="{id}-b-{side}" d="{d}" fill="none" stroke="{sc}"{sop} stroke-width="{bw_s:.1}"{op_attr}{node_clip_attr}/>"#
+                                );
+                            }
+                            continue;
+                        }
                         let (x1, y1, x2, y2) = match side {
                             "top" => (b.x, b.y + half, b.right(), b.y + half),
                             "bottom" => (b.x, b.bottom() - half, b.right(), b.bottom() - half),
@@ -561,7 +599,7 @@ fn emit_text_element(
         .map(String::as_str)
         .unwrap_or(fam_raw);
     let fam = escape_xml(fam_effective);
-    let fs = ui.style.font_size.clamp(8.0, 96.0);
+    let fs = ui.style.font_size.clamp(1.0, 500.0);
     let fw = ui.style.font_weight;
     let ascender_ratio = font_embed::measure_ascender_ratio(fam_raw).unwrap_or(0.78);
     let italic_attr = if ui.style.italic {
@@ -586,14 +624,18 @@ fn emit_text_element(
         .filter(|s| !s.is_empty() && *s != "normal")
     {
         // Always explicitly preserve `wght` (even 400!) and CSS `font-optical-sizing: auto`
-        // (`opsz = font_size`) so Pango/Inkscape never drops variable fonts (e.g. X's `CHRP` axis
-        // or YouTube Marquee) down to their thinnest master weight (200)!
+        // (only when the font actually exposes an `opsz` axis!) so Pango/Inkscape never drops
+        // variable fonts (e.g. X's `CHRP` axis or YouTube Marquee) down to their thinnest master weight!
         let mut full = s.replace('"', "'");
         if !full.contains("wght") {
             full.push_str(&format!(", 'wght' {fw}"));
         }
-        if !full.contains("opsz") {
-            full.push_str(&format!(", 'opsz' {fs:.1}"));
+        if !full.contains("opsz")
+            && let Some(axes) = font_embed::font_var_axes(fam_effective)
+            && let Some((min_opsz, max_opsz)) = axes.opsz_range
+        {
+            let opsz = fs.clamp(min_opsz, max_opsz);
+            full.push_str(&format!(", 'opsz' {opsz:.1}"));
         }
         format!(r#" style="font-variation-settings:{};""#, escape_xml(&full))
     } else if let Some(axes) = font_embed::font_var_axes(fam_effective) {
@@ -688,9 +730,10 @@ fn emit_text_element(
     }
 }
 
-/// Preserves `viewBox` and `fill` attributes from captured inline `<svg>` while extracting inner markup
-/// so nested icons scale & color accurately in Inkscape, Figma, and browsers.
-fn extract_svg_parts(xml: &str) -> (String, String, String) {
+/// Preserves `viewBox`, `fill`, stroke attributes, `preserveAspectRatio`, and `opacity` from
+/// captured inline `<svg>` while extracting inner markup so nested icons scale & color accurately
+/// in Inkscape, Figma, and browsers.
+fn extract_svg_parts(xml: &str) -> (String, bool, String) {
     let trimmed = xml.trim();
     if let Some(gt) = trimmed.find('>')
         && trimmed.to_ascii_lowercase().starts_with("<svg")
@@ -698,15 +741,31 @@ fn extract_svg_parts(xml: &str) -> (String, String, String) {
         && gt + 1 <= end
     {
         let open_tag = &trimmed[..gt];
-        let vb = extract_xml_attr(open_tag, "viewBox")
-            .map(|v| format!(r#" viewBox="{}""#, escape_xml(&v)))
-            .unwrap_or_default();
-        let fill = extract_xml_attr(open_tag, "fill")
-            .map(|v| format!(r#" fill="{}""#, escape_xml(&v)))
-            .unwrap_or_default();
-        return (vb, fill, trimmed[gt + 1..end].to_string());
+        let mut attrs = String::new();
+        let mut has_opacity = false;
+        for name in [
+            "viewBox",
+            "fill",
+            "stroke",
+            "stroke-width",
+            "stroke-linecap",
+            "stroke-linejoin",
+            "stroke-miterlimit",
+            "stroke-dasharray",
+            "stroke-dashoffset",
+            "preserveAspectRatio",
+            "opacity",
+        ] {
+            if let Some(v) = extract_xml_attr(open_tag, name) {
+                if name == "opacity" {
+                    has_opacity = true;
+                }
+                let _ = write!(attrs, r#" {name}="{}""#, escape_xml(&v));
+            }
+        }
+        return (attrs, has_opacity, trimmed[gt + 1..end].to_string());
     }
-    (String::new(), String::new(), trimmed.to_string())
+    (String::new(), false, trimmed.to_string())
 }
 
 fn extract_xml_attr(open_tag: &str, attr_name: &str) -> Option<String> {
@@ -739,7 +798,18 @@ fn inline_remote_svg_hrefs(svg_xml: &str) -> String {
     let mut replacements: Vec<(String, String)> = Vec::new();
     let mut pos = 0usize;
     while let Some(rel) = out[pos..].find("href=") {
-        let val_start = pos + rel + 5;
+        let href_idx = pos + rel;
+        let is_valid_attr = if href_idx == 0 {
+            true
+        } else {
+            let prev = out.as_bytes()[href_idx - 1];
+            prev.is_ascii_whitespace() || prev == b':'
+        };
+        let val_start = href_idx + 5;
+        if !is_valid_attr {
+            pos = val_start;
+            continue;
+        }
         let rest = &out[val_start..];
         let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') else {
             pos = val_start;
@@ -904,9 +974,16 @@ fn css_gradient_to_svg_def(id: &str, css: &str) -> Option<String> {
             };
             stop_start_idx = 1;
         }
-    } else if !parts[0].contains("rgb") && !parts[0].contains('#') && !parts[0].contains("hsl") {
-        // Skip radial shape/position prefix (e.g. `circle at center`)
-        stop_start_idx = 1;
+    } else {
+        let first_low = parts[0].trim().to_ascii_lowercase();
+        let is_radial_prefix = first_low.starts_with("circle")
+            || first_low.starts_with("ellipse")
+            || first_low.starts_with("closest-")
+            || first_low.starts_with("farthest-")
+            || first_low.starts_with("at ");
+        if is_radial_prefix {
+            stop_start_idx = 1;
+        }
     }
 
     let mut stops: Vec<(Color, Option<f32>)> = Vec::new();
@@ -1142,6 +1219,71 @@ fn partial_rounded_border_path(
         d.push(' ');
     }
     d.trim().to_string()
+}
+
+/// Generates an SVG `<path>` for a single border side on a rounded box when adjacent sides have
+/// differing widths or colors, trimming each straight edge cleanly inside the corner radii and
+/// tracing half of each joining corner arc (45° miter approximation) so lines never poke out.
+fn single_side_rounded_border_path(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    [tl, tr, br, bl]: [f32; 4],
+    side: &str,
+) -> String {
+    let x2 = x + w;
+    let y2 = y + h;
+    let k = std::f32::consts::FRAC_1_SQRT_2; // cos(45°) = sin(45°)
+    let mut d = String::with_capacity(64);
+    match side {
+        "top" => {
+            if tl > 0.05 {
+                let _ = write!(d, "M {:.1} {:.1} A {tl:.1} {tl:.1} 0 0 1 {:.1} {y:.1}", x + tl * (1.0 - k), y + tl * (1.0 - k), x + tl);
+            } else {
+                let _ = write!(d, "M {x:.1} {y:.1}");
+            }
+            let _ = write!(d, " H {:.1}", x2 - tr);
+            if tr > 0.05 {
+                let _ = write!(d, " A {tr:.1} {tr:.1} 0 0 1 {:.1} {:.1}", x2 - tr * (1.0 - k), y + tr * (1.0 - k));
+            }
+        }
+        "right" => {
+            if tr > 0.05 {
+                let _ = write!(d, "M {:.1} {:.1} A {tr:.1} {tr:.1} 0 0 1 {x2:.1} {:.1}", x2 - tr * (1.0 - k), y + tr * (1.0 - k), y + tr);
+            } else {
+                let _ = write!(d, "M {x2:.1} {y:.1}");
+            }
+            let _ = write!(d, " V {:.1}", y2 - br);
+            if br > 0.05 {
+                let _ = write!(d, " A {br:.1} {br:.1} 0 0 1 {:.1} {:.1}", x2 - br * (1.0 - k), y2 - br * (1.0 - k));
+            }
+        }
+        "bottom" => {
+            if br > 0.05 {
+                let _ = write!(d, "M {:.1} {:.1} A {br:.1} {br:.1} 0 0 1 {:.1} {y2:.1}", x2 - br * (1.0 - k), y2 - br * (1.0 - k), x2 - br);
+            } else {
+                let _ = write!(d, "M {x2:.1} {y2:.1}");
+            }
+            let _ = write!(d, " H {:.1}", x + bl);
+            if bl > 0.05 {
+                let _ = write!(d, " A {bl:.1} {bl:.1} 0 0 1 {:.1} {:.1}", x + bl * (1.0 - k), y2 - bl * (1.0 - k));
+            }
+        }
+        "left" => {
+            if bl > 0.05 {
+                let _ = write!(d, "M {:.1} {:.1} A {bl:.1} {bl:.1} 0 0 1 {x:.1} {:.1}", x + bl * (1.0 - k), y2 - bl * (1.0 - k), y2 - bl);
+            } else {
+                let _ = write!(d, "M {x:.1} {y2:.1}");
+            }
+            let _ = write!(d, " V {:.1}", y + tl);
+            if tl > 0.05 {
+                let _ = write!(d, " A {tl:.1} {tl:.1} 0 0 1 {:.1} {:.1}", x + tl * (1.0 - k), y + tl * (1.0 - k));
+            }
+        }
+        _ => {}
+    }
+    d
 }
 
 fn parse_asymmetric_radii(ui: &UiNode, w: f32, h: f32) -> Option<[f32; 4]> {

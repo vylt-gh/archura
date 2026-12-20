@@ -359,7 +359,7 @@ mod tests {
         assert!(svg.contains(r##"fill="#ffffff" fill-opacity="0.102""##));
         assert!(svg.contains(r#"<path id="pill""#), "expected asymmetric border_radii to emit SVG <path>");
         assert!(!svg.contains("#ffffff1a"), "SVG 1.1 must never emit 8-digit hex colors");
-        assert!(svg.contains("font-variation-settings:&#39;wdth&#39; 25, &#39;wght&#39; 600, &#39;opsz&#39; 14.0;"));
+        assert!(svg.contains("font-variation-settings:&#39;wdth&#39; 25, &#39;wght&#39; 600;"));
         assert!(svg.contains(r#"clipPath id="archura-viewport""#));
         assert!(svg.contains(r#"clipPath id="clip-1""#));
         assert!(svg.contains(r#"rx="20.0" ry="20.0""#));
@@ -392,6 +392,27 @@ mod tests {
         assert!(!svg2.contains(r#"<rect id="cmt""#), "per-side border must not emit 4-sided rect");
         assert!(svg2.contains(r#"<feGaussianBlur stdDeviation="10.0"/>"#));
 
+        // Verify outer <svg> stroke attributes, combined image+ancestor clipPaths, and named-color radial-gradient stops
+        let mut stroked_svg = UiNode::new("ico", Role::Svg, Rect::new(10.0, 260.0, 24.0, 24.0));
+        stroked_svg.style.opacity = 0.7;
+        stroked_svg.inline_svg = Some(
+            r##"<svg viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>"##.into(),
+        );
+        let mut clipped_img = UiNode::new("thumb", Role::Image, Rect::new(10.0, 290.0, 80.0, 45.0));
+        clipped_img.style.border_radius = 8.0;
+        clipped_img.raw_attrs.insert("clip_bounds".into(), "10.0,290.0,60.0,45.0".into());
+        clipped_img.raw_attrs.insert("clip_radii".into(), "12.0,12.0,12.0,12.0".into());
+        clipped_img.source = archura_core::ContentSource::HybridImage { asset_id: "av1".into() };
+        let mut rad_box = UiNode::new("rad", Role::Panel, Rect::new(100.0, 290.0, 40.0, 40.0));
+        rad_box.raw_attrs.insert("bg_gradient".into(), "radial-gradient(transparent 0%, black 100%)".into());
+        doc.root.children.extend([stroked_svg, clipped_img, rad_box]);
+        let svg3 = svg::render_svg(&doc);
+        assert!(svg3.contains(r##"stroke="#ffffff" stroke-width="2" stroke-linecap="round""##), "expected outer <svg> stroke attrs preserved");
+        assert!(svg3.contains(r#"opacity="0.70""#), "expected inline <svg> opacity preserved");
+        assert!(svg3.contains(r#"<radialGradient id=""#), "expected named-color radial-gradient to emit <radialGradient>");
+        assert!(svg3.contains(r##"stop-color="#000000" stop-opacity="0.000""##), "expected transparent first stop preserved");
+        assert!(svg3.contains(r#"<g clip-path="url(#clip-"#) && svg3.contains(r#"<image id="thumb""#), "expected rounded image to keep both self and ancestor clipPath");
+
         // On Linux with fontconfig, generic sans-serif resolves & embeds a real font binary in BOTH SVG and HTML
         #[cfg(target_os = "linux")]
         {
@@ -407,6 +428,21 @@ mod tests {
                 style_block.contains("data:font/"),
                 "expected @font-face binary injected into <style> even when body mentions data:font/"
             );
+
+            // Verify html.rs injects local OS @font-face rules even when web @font-face is already present (without duplicating web rule)
+            // and rewrites single-quoted font-family stacks emitted by escapeAttr!
+            let mut run3 = UiNode::new("r3", Role::Text, Rect::new(10.0, 40.0, 60.0, 16.0));
+            run3.text = Some("sq".into());
+            run3.style.font_family = Some("-apple-system, 'NonExistentFontXYZ', sans-serif".into());
+            doc.root.children.push(run3);
+            doc.font_face_css = Some("@font-face { font-family: 'FakeWeb'; src: url('data:font/woff2;base64,AAAA'); }".into());
+            doc.dom_html = Some(
+                "<!DOCTYPE html><html><head><style>@font-face { font-family: 'FakeWeb'; src: url('data:font/woff2;base64,AAAA'); }\nbody{margin:0;}</style></head><body><p style=\"font-family:-apple-system, 'NonExistentFontXYZ', sans-serif;\">hi</p></body></html>".into(),
+            );
+            let html_with_web = html::render_html(&doc);
+            assert_eq!(html_with_web.matches("FakeWeb").count(), 1, "must not duplicate existing web @font-face in HTML");
+            assert!(html_with_web.contains("data:font/ttf;base64,"), "must still inject local OS @font-face alongside web @font-face");
+            assert!(html_with_web.contains("font-family:'Noto Sans', -apple-system, 'NonExistentFontXYZ', sans-serif;"), "must rewrite single-quoted font-family stack");
         }
 
         // Markdown keeps same-line spans on one line instead of splitting into paragraphs

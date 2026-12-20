@@ -177,7 +177,10 @@
   const placeholderCssRules = [];
   const fixedLayerChunks = [];
 
+  const visitedSheets = new WeakSet();
   function collectFontFacesFromSheet(sheet, fallbackBase) {
+    if (!sheet || visitedSheets.has(sheet)) return;
+    visitedSheets.add(sheet);
     try {
       const rules = sheet.cssRules;
       if (!rules) return;
@@ -193,6 +196,11 @@
             }
           });
           shadowFontCssSet.add(resolved);
+        } else if (rule.type === CSSRule.IMPORT_RULE && rule.styleSheet) {
+          collectFontFacesFromSheet(rule.styleSheet, baseHref);
+        } else if (rule.cssRules && rule.cssRules.length > 0) {
+          // Recurse into @media, @supports, @layer, @container, @scope rules
+          collectFontFacesFromSheet({ cssRules: rule.cssRules, href: baseHref }, baseHref);
         }
       }
     } catch (_) {
@@ -217,7 +225,8 @@
     if (rect.width <= 1.5 && rect.height <= 1.5 && cs.overflow === "hidden") return true;
     if (cs.clip === "rect(0px, 0px, 0px, 0px)" || cs.clip === "rect(1px, 1px, 1px, 1px)") return true;
     if (cs.clipPath && cs.clipPath.includes("inset(50%)")) return true;
-    if (cs.opacity === "0" || cs.visibility === "hidden" || cs.display === "none") return true;
+    const op = parseFloat(cs.opacity);
+    if ((Number.isFinite(op) && op <= 0.001) || cs.visibility === "hidden" || cs.display === "none") return true;
     return false;
   }
 
@@ -303,18 +312,18 @@
       el.children.length === 0 &&
       !!(el.textContent || "").trim() &&
       cs.whiteSpace === "nowrap" &&
-      hasNoBoxPaint &&
       isNotClipped;
     const suppressFakeEllipsis =
       isSimpleTextLeaf &&
       (cs.textOverflow === "ellipsis" || cs.overflowX === "clip" || cs.overflowX === "hidden");
-    let suppressTightTextWidth = suppressFakeEllipsis;
+    const isLeftAligned = cs.textAlign === "left" || cs.textAlign === "start";
+    let suppressTightTextWidth = suppressFakeEllipsis && hasNoBoxPaint && isLeftAligned;
+    let padTightTextWidth = suppressFakeEllipsis && (!hasNoBoxPaint || !isLeftAligned);
     if (
       !suppressTightTextWidth &&
+      !padTightTextWidth &&
       !isSvg &&
-      hasNoBoxPaint &&
       isNotClipped &&
-      (cs.textAlign === "left" || cs.textAlign === "start") &&
       !["IMG", "CANVAS", "VIDEO", "INPUT", "TEXTAREA", "SELECT", "HR"].includes(el.tagName) &&
       !!(el.textContent || "").trim()
     ) {
@@ -323,7 +332,7 @@
       const rHeight = el.getBoundingClientRect().height;
       const hasFlexOrGridChild =
         disp.includes("flex") || disp.includes("grid");
-      // Only unfreeze tight auto-sized single-line text boxes (leaf text or simple inline wrapper
+      // Only relax tight auto-sized single-line text boxes (leaf text or simple inline wrapper
       // like `<a><div><span>1,072</span> <span>Following</span></div></a>`), never full-width layout bars!
       const isSimpleInlineWrapper =
         !hasFlexOrGridChild &&
@@ -335,7 +344,11 @@
         const parentW = el.parentElement ? el.parentElement.getBoundingClientRect().width : 0;
         const myW = el.getBoundingClientRect().width;
         if (parentW <= 0 || myW < parentW - 2) {
-          suppressTightTextWidth = true;
+          if (hasNoBoxPaint && isLeftAligned) {
+            suppressTightTextWidth = true;
+          } else {
+            padTightTextWidth = true;
+          }
         }
       }
     }
@@ -361,6 +374,12 @@
       if (!isSvg && (p === "fill" || p === "stroke" || p === "stroke-width")) continue;
       let v = cs.getPropertyValue(p);
       if (!v || SKIP_DEFAULTS[p] === v) continue;
+      if (padTightTextWidth && p === "width" && v.endsWith("px")) {
+        const nw = parseFloat(v);
+        if (Number.isFinite(nw) && nw > 0 && Math.abs(nw - Math.round(nw)) > 0.01) {
+          v = Math.ceil(nw + 0.5) + "px";
+        }
+      }
       // Never emit raw `position:fixed` inside `.archura-page` or nested hoisted blocks so off-crop
       // or nested fixed elements cannot escape `.archura-clip` and pin themselves to `(0, 0)`!
       if (p === "position" && v === "fixed") v = "absolute";
@@ -449,9 +468,13 @@
         // size (`pw + padL + padR`, `ph + padT + padB`) matching `elRect`!
         let bwBox = pw;
         let bhBox = ph;
-        if (pStyle.stroke_gradient && cs.boxSizing === "content-box") {
-          bwBox = pw + (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-          bhBox = ph + (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+        if (cs.boxSizing === "content-box") {
+          bwBox = pw +
+            (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) +
+            (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0);
+          bhBox = ph +
+            (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) +
+            (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
         }
         if (cs.position === "absolute" || cs.position === "fixed") {
           const lVal = parseFloat(cs.left);
@@ -467,6 +490,18 @@
           if (tm) {
             px += parseFloat(tm[1]) || 0;
             py += parseFloat(tm[2]) || 0;
+          }
+          // Apply CSS individual `translate` property (e.g. `10px -5px` or `50% -50%`)
+          if (cs.translate && cs.translate !== "none") {
+            const trParts = cs.translate.trim().split(/\s+/);
+            const parseTrans = (tok, dim) => {
+              if (!tok) return 0;
+              const val = parseFloat(tok);
+              if (!Number.isFinite(val)) return 0;
+              return tok.endsWith("%") ? (val / 100) * dim : val;
+            };
+            px += parseTrans(trParts[0], bwBox);
+            py += parseTrans(trParts[1], bhBox);
           }
         }
         const pr = { left: px, top: py, right: px + bwBox, bottom: py + bhBox, width: bwBox, height: bhBox };
@@ -522,6 +557,7 @@
 
   function extractTextStyle(cs) {
     const fw = parseInt(cs.fontWeight, 10);
+    const op = parseFloat(cs.opacity);
     return {
       fg_color: !isTransparent(cs.color) ? cs.color : null,
       font_family: cs.fontFamily || null,
@@ -531,7 +567,7 @@
       font_variation_settings: cs.fontVariationSettings && cs.fontVariationSettings !== "normal" ? cs.fontVariationSettings : null,
       italic: cs.fontStyle === "italic" || cs.fontStyle === "oblique",
       underline: (cs.textDecorationLine || "").includes("underline"),
-      opacity: parseFloat(cs.opacity) || 1.0,
+      opacity: Number.isFinite(op) ? op : 1.0,
       text_align: parseAlign(cs.textAlign),
     };
   }
@@ -604,43 +640,63 @@
   }
 
   function inlineSvgUses(svgEl, clone) {
-    const uses = Array.from(clone.querySelectorAll("use"));
-    if (uses.length === 0) return;
     const doc = svgEl.ownerDocument || document;
-    for (const u of uses) {
-      const href = u.getAttribute("href") || u.getAttribute("xlink:href") || "";
-      if (!href.startsWith("#")) continue;
-      const targetId = href.slice(1);
-      const target = doc.getElementById(targetId) || doc.querySelector('[id="' + targetId.replace(/"/g, '\\"') + '"]');
-      if (!target) continue;
-      const g = doc.createElementNS("http://www.w3.org/2000/svg", "g");
-      for (const attr of ["fill", "stroke", "stroke-width", "opacity", "transform", "color", "class"]) {
-        const val = u.getAttribute(attr);
-        if (val) g.setAttribute(attr, val);
+    const rootNode = typeof svgEl.getRootNode === "function" ? svgEl.getRootNode() : null;
+    const findById = (id) => {
+      if (rootNode && typeof rootNode.getElementById === "function") {
+        const hit = rootNode.getElementById(id);
+        if (hit) return hit;
       }
-      const ux = parseFloat(u.getAttribute("x")) || 0;
-      const uy = parseFloat(u.getAttribute("y")) || 0;
-      if ((ux || uy) && !g.getAttribute("transform")) {
-        g.setAttribute("transform", `translate(${ux},${uy})`);
-      }
-      const tTag = (target.tagName || "").toLowerCase();
-      if (tTag === "symbol") {
-        if (!clone.getAttribute("viewBox") && target.getAttribute("viewBox")) {
-          clone.setAttribute("viewBox", target.getAttribute("viewBox"));
+      const docHit = doc.getElementById(id);
+      if (docHit) return docHit;
+      const escaped = id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      return (rootNode && rootNode.querySelector ? rootNode.querySelector('[id="' + escaped + '"]') : null) ||
+        doc.querySelector('[id="' + escaped + '"]');
+    };
+    const expandedIds = new Set();
+    for (let depth = 0; depth < 6; depth++) {
+      const uses = Array.from(clone.querySelectorAll("use"));
+      if (uses.length === 0) break;
+      let replacedAny = false;
+      for (const u of uses) {
+        const href = u.getAttribute("href") || u.getAttribute("xlink:href") || "";
+        if (!href.startsWith("#")) continue;
+        const targetId = href.slice(1);
+        if (!targetId || expandedIds.has(targetId + "@" + depth)) continue;
+        const target = findById(targetId);
+        if (!target) continue;
+        expandedIds.add(targetId + "@" + depth);
+        const g = doc.createElementNS("http://www.w3.org/2000/svg", "g");
+        for (const attr of ["fill", "stroke", "stroke-width", "opacity", "transform", "color", "class"]) {
+          const val = u.getAttribute(attr);
+          if (val) g.setAttribute(attr, val);
         }
-        for (const ch of target.childNodes) {
-          g.appendChild(ch.cloneNode(true));
+        const ux = parseFloat(u.getAttribute("x")) || 0;
+        const uy = parseFloat(u.getAttribute("y")) || 0;
+        if ((ux || uy) && !g.getAttribute("transform")) {
+          g.setAttribute("transform", `translate(${ux},${uy})`);
         }
-      } else {
-        g.appendChild(target.cloneNode(true));
+        const tTag = (target.tagName || "").toLowerCase();
+        if (tTag === "symbol") {
+          if (!clone.getAttribute("viewBox") && target.getAttribute("viewBox")) {
+            clone.setAttribute("viewBox", target.getAttribute("viewBox"));
+          }
+          for (const ch of target.childNodes) {
+            g.appendChild(ch.cloneNode(true));
+          }
+        } else {
+          g.appendChild(target.cloneNode(true));
+        }
+        // Copy fill/stroke if missing on <use> target so sprite icons (e.g. X's History/Bookmark) inherit color
+        if (!g.getAttribute("fill") && target.getAttribute("fill")) {
+          g.setAttribute("fill", target.getAttribute("fill"));
+        }
+        if (u.parentNode) {
+          u.parentNode.replaceChild(g, u);
+          replacedAny = true;
+        }
       }
-      // Copy fill/stroke if missing on <use> target so sprite icons (e.g. X's History/Bookmark) inherit color
-      if (!g.getAttribute("fill") && target.getAttribute("fill")) {
-        g.setAttribute("fill", target.getAttribute("fill"));
-      }
-      if (u.parentNode) {
-        u.parentNode.replaceChild(g, u);
-      }
+      if (!replacedAny) break;
     }
   }
 
@@ -661,6 +717,19 @@
     return null;
   }
 
+  const SVG_DEF_TAGS = new Set([
+    "defs", "clippath", "lineargradient", "radialgradient",
+    "pattern", "stop", "filter", "mask", "symbol", "marker",
+  ]);
+  function isInsideSvgDef(el, svgRoot) {
+    let cur = el;
+    while (cur && cur !== svgRoot) {
+      if (SVG_DEF_TAGS.has((cur.tagName || "").toLowerCase())) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function resolveSvgCloneColors(svgEl, clone, cs) {
     // 1. Strip CSS-hidden inner SVG children (e.g. Control Panel for Twitter hides X logo paths
     //    via display:none / visibility:hidden / opacity:0 while swapping background-image!)
@@ -672,8 +741,7 @@
     for (let i = 0; i < count; i++) {
       const oe = origEls[i];
       const ce = cloneEls[i];
-      const tLow = (oe.tagName || "").toLowerCase();
-      if (tLow === "defs" || tLow === "clippath" || tLow === "lineargradient" || tLow === "radialgradient" || tLow === "stop" || tLow === "filter" || tLow === "mask" || tLow === "symbol") {
+      if (isInsideSvgDef(oe, svgEl)) {
         continue;
       }
       const ocs = getComputedStyle(oe);
@@ -948,18 +1016,23 @@
     // sits outside `.archura-page`!). For `position: sticky`, leave a flow spacer behind so siblings below
     // (e.g. X's pinned tweet below the `Tweets/Replies` bar) never jump upward!
     if (!inFixedHoist && tag !== "BODY" && (cs.position === "fixed" || cs.position === "sticky") && inCrop && !isHidden) {
-      const fixedHtml = walkHtmlAndVector(el, null, false, true, rootClipBox, null, ctxKey, inheritedPosLayer);
+      const isSticky = cs.position === "sticky";
+      const hoistClip = isSticky ? clipBox : rootClipBox;
+      const hoistRounded = isSticky ? roundedClip : null;
+      const fixedHtml = walkHtmlAndVector(el, null, false, true, hoistClip, hoistRounded, ctxKey, inheritedPosLayer);
       if (fixedHtml) {
+        const zVal = cs.zIndex !== "auto" ? cs.zIndex : (isSticky ? "0" : "1");
+        const ovCss = isSticky && hoistRounded ? "overflow:hidden;" : "";
         fixedLayerChunks.push(
           '<div style="position:absolute;left:' + (rect.left - crop.x).toFixed(1) +
           'px;top:' + (rect.top - crop.y).toFixed(1) +
           'px;width:' + rect.width.toFixed(1) +
           'px;height:' + rect.height.toFixed(1) +
-          'px;z-index:' + (cs.zIndex !== "auto" ? cs.zIndex : "10") + ';">' +
+          'px;z-index:' + zVal + ';' + ovCss + '">' +
           fixedHtml + "</div>"
         );
       }
-      if (cs.position === "sticky") {
+      if (isSticky) {
         return '<div style="width:' + rect.width.toFixed(1) + 'px;height:' + rect.height.toFixed(1) + 'px;flex-shrink:0;pointer-events:none;"></div>';
       }
       return "";
@@ -972,6 +1045,13 @@
     const createsStackCtx = hasExplicitZ || pos === "fixed" || pos === "sticky" ||
       (parseFloat(cs.opacity) < 0.999) ||
       (cs.transform && cs.transform !== "none") ||
+      (cs.translate && cs.translate !== "none") ||
+      (cs.scale && cs.scale !== "none") ||
+      (cs.rotate && cs.rotate !== "none") ||
+      (cs.filter && cs.filter !== "none") ||
+      (cs.backdropFilter && cs.backdropFilter !== "none") ||
+      (cs.clipPath && cs.clipPath !== "none") ||
+      (cs.mixBlendMode && cs.mixBlendMode !== "normal") ||
       cs.isolation === "isolate";
     // Per CSS 2.1 Appendix E step 8, transform/opacity/isolation stacking contexts paint in the
     // positioned layer (posFlag >= 1), NEVER underneath a position:relative; z-index:auto ancestor!
@@ -1006,6 +1086,7 @@
     }
 
     // Emit vector layer entry for visible boxes, SVGs, images, canvases, inputs
+    let cachedMediaUri = undefined;
     if (!isHidden && inCrop && vectorCount < MAX_VECTOR_NODES) {
       const boxStyle = extractBoxStyle(cs);
       if (tag === "SVG" || tag === "svg") {
@@ -1021,7 +1102,7 @@
             role: "svg",
             tag: "svg",
             bounds: { x: rect.left - crop.x + chromePadLeft, y: rect.top - crop.y + chromePadTop, width: rect.width, height: rect.height },
-            style: boxStyle,
+            style: Object.assign({}, boxStyle),
             inline_svg: bgSvgXml,
             _sk: myKey,
           });
@@ -1042,6 +1123,7 @@
         const isBlurredDecor = (cs.filter || "").includes("blur(") && (el.getAttribute("aria-hidden") === "true" || parseFloat(cs.opacity) < 0.7 || (el.className && String(el.className).toLowerCase().includes("blur")));
         if (!isBlurredDecor) {
           const uri = elementToDataUri(el);
+          cachedMediaUri = uri;
           const aid = registerPngAsset(uri);
           const fallbackSrc = !aid && tag === "IMG" ? (el.currentSrc || el.src || null) : null;
           // Inherit border-radius from an overflow-clipping wrapper (e.g. YouTube circular avatars & rounded thumbnails)
@@ -1139,7 +1221,7 @@
 
     if (tag === "CANVAS" || tag === "VIDEO") {
       const style = serializeStyle(cs, parentCs, el);
-      const uri = elementToDataUri(el);
+      const uri = cachedMediaUri !== undefined ? cachedMediaUri : elementToDataUri(el);
       if (uri) {
         return '<img data-archura-id="' + archId + '" src="' + uri + '" style="' + escapeAttr(style) + '"/>';
       }
@@ -1148,7 +1230,8 @@
 
     if (tag === "IMG") {
       const style = serializeStyle(cs, parentCs, el);
-      const uri = elementToDataUri(el) || el.currentSrc || el.src || "";
+      const rawUri = cachedMediaUri !== undefined ? cachedMediaUri : elementToDataUri(el);
+      const uri = rawUri || el.currentSrc || el.src || "";
       const alt = escapeAttr(el.getAttribute("alt") || "");
       return '<img data-archura-id="' + archId + '" alt="' + alt + '" src="' + escapeAttr(uri) + '" style="' + escapeAttr(style) + '"/>';
     }
@@ -1156,7 +1239,7 @@
     const lowerTag = tag === "BODY" ? "div" : tag.toLowerCase();
     let style = serializeStyle(cs, parentCs, el);
     if (inFixedHoist) {
-      style += "position:static;margin:0;width:100%;height:100%;";
+      style += "position:static;margin:0;width:100%;height:100%;box-sizing:border-box;";
     }
     let attrs = ' data-archura-id="' + archId + '"' + (style ? ' style="' + escapeAttr(style) + '"' : "");
     if (tag === "A" && el.href) attrs += ' href="' + escapeAttr(el.href) + '"';
@@ -1178,7 +1261,7 @@
       let slotInner = "";
       const list = assigned.length > 0 ? assigned : Array.from(el.childNodes);
       for (const ch of list) {
-        slotInner += walkHtmlAndVector(ch, parentCs, isHidden, false, nextClipBox, nextRoundedClip, nextCtxKey, nextInheritedPos);
+        slotInner += walkHtmlAndVector(ch, cs, isHidden, false, nextClipBox, nextRoundedClip, nextCtxKey, nextInheritedPos);
       }
       return slotInner;
     }
@@ -1315,12 +1398,15 @@
         }
       })
     );
+    const dataUriMap = new Map();
     for (const [u, dataUri] of fetched) {
-      if (dataUri) {
-        out = out.split(u).join(dataUri);
-      }
+      if (dataUri) dataUriMap.set(u, dataUri);
     }
-    return out;
+    if (dataUriMap.size === 0) return cssText;
+    return cssText.replace(/url\((["']?)(https?:\/\/[^)"']+)\1\)/gi, (match, q, u) => {
+      const dataUri = dataUriMap.get(u);
+      return dataUri ? `url(${q}${dataUri}${q})` : match;
+    });
   }
 
   // Inline every accessible same-origin / CORS-allowed @font-face binary right here (hits browser cache!)

@@ -155,8 +155,11 @@ async function inlineCrossOriginAssets(snap) {
     );
     let extraAssetIdx = Object.keys(assets).length;
     for (const [origUrl, fetched] of results) {
-      if (!fetched) continue;
-      fetchedByUrl.set(origUrl, fetched);
+      if (fetched) fetchedByUrl.set(origUrl, fetched);
+    }
+    const orderedEntries = Array.from(fetchedByUrl.entries())
+      .sort((a, b) => b[0].length - a[0].length);
+    for (const [origUrl, fetched] of orderedEntries) {
       const escaped = origUrl.replace(/&/g, "&amp;");
       html = html.split(origUrl).join(fetched.dataUri);
       if (escaped !== origUrl) {
@@ -167,7 +170,7 @@ async function inlineCrossOriginAssets(snap) {
     if (Array.isArray(snap.vector_nodes)) {
       for (const vn of snap.vector_nodes) {
         if (vn.inline_svg) {
-          for (const [origUrl, fetched] of fetchedByUrl.entries()) {
+          for (const [origUrl, fetched] of orderedEntries) {
             const escaped = origUrl.replace(/&/g, "&amp;");
             if (vn.inline_svg.includes(origUrl)) {
               vn.inline_svg = vn.inline_svg.split(origUrl).join(fetched.dataUri);
@@ -247,19 +250,24 @@ async function inlineCrossOriginAssets(snap) {
     const fontResults = await Promise.all(
       Array.from(fontFileUrls).map(async (fu) => [fu, await fetchAsDataUri(fu, 6000)])
     );
+    const fontUriMap = new Map();
     for (const [fu, fetched] of fontResults) {
-      if (fetched && fetched.dataUri) {
-        combinedFontCss = combinedFontCss.split(fu).join(fetched.dataUri);
-      }
+      if (fetched && fetched.dataUri) fontUriMap.set(fu, fetched.dataUri);
+    }
+    if (fontUriMap.size > 0) {
+      combinedFontCss = combinedFontCss.replace(/url\((["']?)(https?:\/\/[^)"']+)\1\)/gi, (match, q, u) => {
+        const dataUri = fontUriMap.get(u);
+        return dataUri ? `url(${q}${dataUri}${q})` : match;
+      });
     }
   }
 
   // Patch the inlined @font-face CSS into BOTH dom_html AND snap.font_face_css (for SVG <defs><style>!)
   if (combinedFontCss.trim()) {
     if (snap.font_face_css && snap.font_face_css.trim()) {
-      html = html.replace(snap.font_face_css, "");
+      html = html.replace(snap.font_face_css, () => "");
     }
-    html = html.replace("/*__ARCHURA_EXTRA_FONTS__*/", combinedFontCss);
+    html = html.replace("/*__ARCHURA_EXTRA_FONTS__*/", () => combinedFontCss);
     snap.font_face_css = combinedFontCss;
   }
 

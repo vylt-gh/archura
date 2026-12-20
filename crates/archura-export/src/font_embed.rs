@@ -30,6 +30,9 @@ fn font_file_cache() -> &'static Mutex<HashMap<String, Option<CachedFontFile>>> 
 pub struct EmbeddedFonts {
     /// Complete `@font-face` CSS rules (web + local OS fonts) with base64 `data:font/...` binaries.
     pub css: String,
+    /// Only locally resolved OS `@font-face` rules (excludes `doc.font_face_css` so HTML export
+    /// can inject missing local OS fonts without duplicating already-present web `@font-face` rules).
+    pub local_css: String,
     /// Maps raw CSS `font-family` stacks whose explicit names weren't installed locally
     /// (e.g. `-apple-system, "Segoe UI", ..., sans-serif` on Linux) to a stack prefixed with
     /// the real embedded OS font family resolved by fontconfig (e.g. `'Noto Sans', ...`).
@@ -46,6 +49,7 @@ pub struct EmbeddedFonts {
 ///    true family name, and records a stack rewrite so SVG/HTML render identically everywhere.
 pub fn build_embedded_fonts(doc: &ArchuraDoc) -> EmbeddedFonts {
     let mut css = String::new();
+    let mut local_css = String::new();
     let mut declared_lower = BTreeSet::new();
     let mut stack_rewrites = HashMap::new();
 
@@ -105,10 +109,12 @@ pub fn build_embedded_fonts(doc: &ArchuraDoc) -> EmbeddedFonts {
             {
                 let escaped_fam = fam.replace('\'', "");
                 let style = if italic { "italic" } else { "normal" };
-                css.push_str(&format!(
+                let rule = format!(
                     "@font-face {{ font-family: '{escaped_fam}'; font-weight: {weight}; font-style: {style}; src: url('data:{};base64,{}') format('{}'); }}\n",
                     cached.mime, cached.b64, cached.format
-                ));
+                );
+                css.push_str(&rule);
+                local_css.push_str(&rule);
             }
             // If CSS used a spelling alias (e.g. YouTube's `"Deja Vu Sans Mono"` vs Fontconfig's
             // `"DejaVu Sans Mono"`), rewrite the SVG stack to prefix the real Fontconfig family
@@ -137,10 +143,12 @@ pub fn build_embedded_fonts(doc: &ArchuraDoc) -> EmbeddedFonts {
             {
                 let escaped_fam = real_family.replace('\'', "");
                 let style = if italic { "italic" } else { "normal" };
-                css.push_str(&format!(
+                let rule = format!(
                     "@font-face {{ font-family: '{escaped_fam}'; font-weight: {weight}; font-style: {style}; src: url('data:{};base64,{}') format('{}'); }}\n",
                     cached.mime, cached.b64, cached.format
-                ));
+                );
+                css.push_str(&rule);
+                local_css.push_str(&rule);
             }
             let escaped_fam = real_family.replace('\'', "");
             stack_rewrites
@@ -151,6 +159,7 @@ pub fn build_embedded_fonts(doc: &ArchuraDoc) -> EmbeddedFonts {
 
     EmbeddedFonts {
         css,
+        local_css,
         stack_rewrites,
     }
 }
@@ -183,12 +192,48 @@ pub fn inline_remaining_remote_font_urls(css: &str) -> String {
             .collect()
     });
 
-    let mut out = css.to_string();
+    let mut map: HashMap<String, String> = HashMap::new();
     for (url, maybe_uri) in fetched {
         if let Some(data_uri) = maybe_uri {
-            out = out.replace(&url, &data_uri);
+            map.insert(url, data_uri);
         }
     }
+    if map.is_empty() {
+        return css.to_string();
+    }
+
+    // Token-scan `url(...)` so shorter URLs never corrupt longer URLs sharing a prefix
+    let lower = css.to_ascii_lowercase();
+    let mut out = String::with_capacity(css.len());
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("url(") {
+        let start = pos + rel + 4;
+        out.push_str(&css[pos..start]);
+        let rest = &css[start..];
+        let Some(close) = rest.find(')') else {
+            out.push_str(rest);
+            return out;
+        };
+        let inner = &rest[..close];
+        let trimmed = inner.trim();
+        let (quote, candidate) = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+        {
+            (&trimmed[..1], trimmed[1..trimmed.len() - 1].trim())
+        } else {
+            ("", trimmed)
+        };
+        if let Some(data_uri) = map.get(candidate) {
+            out.push_str(quote);
+            out.push_str(data_uri);
+            out.push_str(quote);
+        } else {
+            out.push_str(inner);
+        }
+        out.push(')');
+        pos = start + close + 1;
+    }
+    out.push_str(&css[pos..]);
     out
 }
 
