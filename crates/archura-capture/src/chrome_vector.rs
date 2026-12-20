@@ -1,7 +1,5 @@
 use archura_core::{Color, Rect, Role, UiNode};
 use image::{Rgba, RgbaImage};
-use std::io::Write as _;
-use std::process::{Command, Stdio};
 
 /// Measured geometry of a browser's rounded content viewport frame (e.g. Helium's 8px rounded
 /// `#353737` hairline border separating the native chrome from the webpage).
@@ -214,8 +212,9 @@ pub fn vectorize_chrome_strip(
         }
     }
 
-    // 3. Vectorize monochrome AT-SPI2 chrome icon buttons (and `+` icon on wide sidebar buttons like `+ New Tab`)
-    if has_potrace() {
+    // 3. Emit exact mathematical Chromium/Helium vector SVG icons for known standard chrome controls
+    //    (NEVER wobbly potrace bitmap tracing!). Unknown/multi-color icons remain honest 1:1 raster.
+    {
         let mut icon_candidates: Vec<(String, Rect)> = Vec::new();
         collect_chrome_icon_candidates(
             a11y_root,
@@ -228,6 +227,9 @@ pub fn vectorize_chrome_strip(
 
         let mut icon_idx = 0usize;
         for (label, r) in icon_candidates {
+            let Some(kind) = classify_chromium_icon(&label) else {
+                continue;
+            };
             let x0 = r.x.floor().max(0.0) as u32;
             let y0 = r.y.floor().max(0.0) as u32;
             let x1 = r.right().ceil().min(chrome_img.width() as f32) as u32;
@@ -235,10 +237,10 @@ pub fn vectorize_chrome_strip(
             if x1 <= x0 + 6 || y1 <= y0 + 6 {
                 continue;
             }
-            if let Some((svg_xml, bg_col, erase_box)) =
-                trace_monochrome_icon(chrome_img, x0, y0, x1 - x0, y1 - y0)
+            if let Some((svg_xml, bg_col, ink_box, erase_box)) =
+                render_chromium_vector_icon(chrome_img, x0, y0, x1 - x0, y1 - y0, kind)
             {
-                // Erase traced icon pixels with its local background color
+                // Erase raster icon pixels cleanly with its local background color
                 let bg_px = Rgba([bg_col.r, bg_col.g, bg_col.b, 255]);
                 for py in erase_box.1..erase_box.3.min(chrome_img.height()) {
                     for px in erase_box.0..erase_box.2.min(chrome_img.width()) {
@@ -246,10 +248,10 @@ pub fn vectorize_chrome_strip(
                     }
                 }
                 icon_idx += 1;
-                let css_x = strip_rect_css.x + x0 as f32 / sx;
-                let css_y = strip_rect_css.y + y0 as f32 / sy;
-                let css_w = (x1 - x0) as f32 / sx;
-                let css_h = (y1 - y0) as f32 / sy;
+                let css_x = strip_rect_css.x + ink_box.x / sx;
+                let css_y = strip_rect_css.y + ink_box.y / sy;
+                let css_w = ink_box.width / sx;
+                let css_h = ink_box.height / sy;
                 let mut icon_node = UiNode::new(
                     format!("chrome-icon-{icon_idx}"),
                     Role::Svg,
@@ -262,8 +264,8 @@ pub fn vectorize_chrome_strip(
 
                 out_html.push_str(&format!(
                     "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;pointer-events:none;\">{svg_xml}</div>",
-                    x0 as f32 / sx,
-                    y0 as f32 / sy,
+                    ink_box.x / sx,
+                    ink_box.y / sy,
                     css_w,
                     css_h
                 ));
@@ -387,53 +389,89 @@ fn brightest_ink_in_span(
     Some(Color::rgb(r, g, b))
 }
 
-fn has_potrace() -> bool {
-    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS.get_or_init(|| {
-        Command::new("potrace")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
+#[derive(Debug, Clone, Copy)]
+enum ChromiumIconKind {
+    CollapseTabs,
+    Back,
+    Forward,
+    Reload,
+    SiteInfoTune,
+    InstallDesktop,
+    BookmarkStar,
+    ExtensionsPuzzle,
+    MediaControl,
+    MenuDots,
+    Minimize,
+    Restore,
+    Close,
+    NewTabPlus,
 }
 
-fn trace_monochrome_icon(
+fn classify_chromium_icon(label: &str) -> Option<ChromiumIconKind> {
+    let l = label.trim().to_ascii_lowercase();
+    if l == "collapse tabs" || l == "expand tabs" || l == "toggle sidebar" || l == "side panel" {
+        Some(ChromiumIconKind::CollapseTabs)
+    } else if l == "back" || l.starts_with("click to go back") {
+        Some(ChromiumIconKind::Back)
+    } else if l == "forward" || l.starts_with("click to go forward") {
+        Some(ChromiumIconKind::Forward)
+    } else if l == "reload" || l == "reload this page" {
+        Some(ChromiumIconKind::Reload)
+    } else if l == "view site information" {
+        Some(ChromiumIconKind::SiteInfoTune)
+    } else if l.starts_with("install ") {
+        Some(ChromiumIconKind::InstallDesktop)
+    } else if l == "bookmark this tab" || l == "edit bookmark for this tab" {
+        Some(ChromiumIconKind::BookmarkStar)
+    } else if l == "extensions" {
+        Some(ChromiumIconKind::ExtensionsPuzzle)
+    } else if l.starts_with("control your music") {
+        Some(ChromiumIconKind::MediaControl)
+    } else if l == "helium" || l == "chrome" || l == "chromium" || l == "brave" || l == "customize and control" {
+        Some(ChromiumIconKind::MenuDots)
+    } else if l == "minimize" {
+        Some(ChromiumIconKind::Minimize)
+    } else if l == "restore" {
+        Some(ChromiumIconKind::Restore)
+    } else if l == "close" {
+        Some(ChromiumIconKind::Close)
+    } else if l == "new tab icon" {
+        Some(ChromiumIconKind::NewTabPlus)
+    } else {
+        None
+    }
+}
+
+/// Measures the exact monochrome ink bounding box & true un-antialiased stroke color of a known
+/// Chromium/Helium chrome button, and emits its exact mathematical geometric SVG vector markup
+/// aligned 1:1 onto the measured ink bounds!
+fn render_chromium_vector_icon(
     img: &RgbaImage,
     x0: u32,
     y0: u32,
     w: u32,
     h: u32,
-) -> Option<(String, Color, (u32, u32, u32, u32))> {
+    kind: ChromiumIconKind,
+) -> Option<(String, Color, Rect, (u32, u32, u32, u32))> {
     if w < 10 || h < 10 || w > 64 || h > 56 {
         return None;
     }
-    // Sample local background from the 4 corners & perimeter of the button box
     let bg = perimeter_median_color(img, x0, y0, w, h);
 
-    // Collect foreground distances & verify monochrome (skip multi-color icons like extension logos!)
-    let mut dists = vec![0.0f32; (w * h) as usize];
     let mut fg_pixels: Vec<(f32, u8, u8, u8)> = Vec::new();
     let mut min_fx = w;
     let mut max_fx = 0u32;
     let mut min_fy = h;
     let mut max_fy = 0u32;
 
-    for dy in 0..h {
-        for dx in 0..w {
+    for dy in 1..h.saturating_sub(1) {
+        for dx in 1..w.saturating_sub(1) {
             let p = img.get_pixel(x0 + dx, y0 + dy).0;
             let dr = p[0] as f32 - bg.r as f32;
             let dg = p[1] as f32 - bg.g as f32;
             let db = p[2] as f32 - bg.b as f32;
             let d = (dr * dr + dg * dg + db * db).sqrt();
-            dists[(dy * w + dx) as usize] = d;
             if d >= 28.0 {
-                // Skip buttons whose ink touches the very outer edge (likely a cropped box/pill, not a centered icon)
-                if dx == 0 || dx + 1 == w || dy == 0 || dy + 1 == h {
-                    continue;
-                }
                 fg_pixels.push((d, p[0], p[1], p[2]));
                 min_fx = min_fx.min(dx);
                 max_fx = max_fx.max(dx);
@@ -443,31 +481,19 @@ fn trace_monochrome_icon(
         }
     }
 
-    if fg_pixels.len() < 10 || max_fx <= min_fx || max_fy <= min_fy {
+    if fg_pixels.len() < 8 || max_fx < min_fx || max_fy < min_fy {
         return None;
     }
-    // Reject solid filled badges/logos (e.g. a grey square with a white letter inside like an
-    // extension badge): their tight ink bounding box has >= 65% fill density, whereas monochrome
-    // line/stroke UI icons (Back, Reload, Star, Tune, Close, +, etc.) are sparse (< 62%)!
-    let tight_area = ((max_fx - min_fx + 1) * (max_fy - min_fy + 1)) as f32;
-    if fg_pixels.len() as f32 > tight_area * 0.62 {
-        return None;
-    }
-
-    // Monochrome check: every strong foreground pixel must have low color saturation (chroma <= 24)
-    let mut max_chroma = 0u8;
+    // Monochrome check so we never overwrite a custom multi-color icon/badge
     for &(_, r, g, b) in &fg_pixels {
-        let chroma = r.max(g).max(b) - r.min(g).min(b);
-        max_chroma = max_chroma.max(chroma);
-    }
-    if max_chroma > 24 {
-        return None;
+        if r.max(g).max(b) - r.min(g).min(b) > 26 {
+            return None;
+        }
     }
 
-    // Pick true stroke color from top 30% highest-contrast foreground pixels
+    // Sample true un-antialiased foreground stroke color from top 25% highest-contrast pixels
     fg_pixels.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let p90 = fg_pixels[(fg_pixels.len() * 90) / 100].0.max(30.0);
-    let top_start = (fg_pixels.len() * 70) / 100;
+    let top_start = (fg_pixels.len() * 75) / 100;
     let strong = &fg_pixels[top_start..];
     let n = strong.len() as u64;
     let col = Color::rgb(
@@ -475,71 +501,101 @@ fn trace_monochrome_icon(
         (strong.iter().map(|v| v.2 as u64).sum::<u64>() / n) as u8,
         (strong.iter().map(|v| v.3 as u64).sum::<u64>() / n) as u8,
     );
-    let hex_col = format!("#{:02x}{:02x}{:02x}", col.r, col.g, col.b);
+    let c = format!("#{:02x}{:02x}{:02x}", col.r, col.g, col.b);
 
-    // Upscale normalized distance field 8x with CatmullRom interpolation and threshold into PBM
-    let mut gray = image::GrayImage::new(w, h);
-    for dy in 0..h {
-        for dx in 0..w {
-            let v = if dx == 0 || dx + 1 == w || dy == 0 || dy + 1 == h {
-                0u8
-            } else {
-                ((dists[(dy * w + dx) as usize] / p90) * 255.0).clamp(0.0, 255.0) as u8
-            };
-            gray.put_pixel(dx, dy, image::Luma([v]));
-        }
-    }
-    let scale = 8u32;
-    let uw = w * scale;
-    let uh = h * scale;
-    let up = image::imageops::resize(&gray, uw, uh, image::imageops::FilterType::CatmullRom);
+    let iw = (max_fx - min_fx + 1) as f32;
+    let ih = (max_fy - min_fy + 1) as f32;
+    let ink_rect = Rect::new((x0 + min_fx) as f32, (y0 + min_fy) as f32, iw, ih);
 
-    // Encode binary P4 PBM (1 = black/fg, 0 = white/bg)
-    let row_bytes = uw.div_ceil(8) as usize;
-    let mut pbm = Vec::with_capacity(32 + row_bytes * uh as usize);
-    let _ = write!(pbm, "P4\n{uw} {uh}\n");
-    for py in 0..uh {
-        let mut byte = 0u8;
-        let mut bit = 7i32;
-        for px in 0..uw {
-            if up.get_pixel(px, py).0[0] >= 134 {
-                byte |= 1 << bit;
-            }
-            bit -= 1;
-            if bit < 0 {
-                pbm.push(byte);
-                byte = 0;
-                bit = 7;
-            }
-        }
-        if bit != 7 {
-            pbm.push(byte);
-        }
-    }
+    // Exact mathematical Chromium 2023 Material Refresh vector icon geometry (crisp at infinite zoom!)
+    let (vb, inner) = match kind {
+        ChromiumIconKind::CollapseTabs => (
+            "0 0 16 14",
+            format!(
+                r#"<rect x="0.75" y="0.75" width="14.5" height="12.5" rx="1.6" fill="none" stroke="{c}" stroke-width="1.5"/><line x1="5.25" y1="0.75" x2="5.25" y2="13.25" stroke="{c}" stroke-width="1.5"/>"#
+            ),
+        ),
+        ChromiumIconKind::Back => (
+            "0 0 13 12",
+            format!(
+                r#"<path d="M 12.25 6 H 2.1 M 6.6 1.1 L 1.7 6 L 6.6 10.9" fill="none" stroke="{c}" stroke-width="1.55" stroke-linecap="butt" stroke-linejoin="miter"/>"#
+            ),
+        ),
+        ChromiumIconKind::Forward => (
+            "0 0 13 12",
+            format!(
+                r#"<path d="M 0.75 6 H 10.9 M 6.4 1.1 L 11.3 6 L 6.4 10.9" fill="none" stroke="{c}" stroke-width="1.55" stroke-linecap="butt" stroke-linejoin="miter"/>"#
+            ),
+        ),
+        ChromiumIconKind::Reload => (
+            // Exact Chromium Refresh circular arc flowing seamlessly into crisp right-angled arrowhead
+            "0 0 14 14",
+            format!(
+                r#"<path d="M 11.9 9.1 A 5.4 5.4 0 1 1 12.1 5.2" fill="none" stroke="{c}" stroke-width="1.55" stroke-linecap="butt"/><path d="M 12.6 1.2 V 5.5 H 8.3" fill="none" stroke="{c}" stroke-width="1.55" stroke-linecap="butt" stroke-linejoin="miter"/>"#
+            ),
+        ),
+        ChromiumIconKind::SiteInfoTune => (
+            "0 0 14 12",
+            format!(
+                r#"<circle cx="3.1" cy="3.1" r="2.25" fill="none" stroke="{c}" stroke-width="1.5"/><line x1="7.0" y1="3.1" x2="13.5" y2="3.1" stroke="{c}" stroke-width="1.5" stroke-linecap="round"/><line x1="0.5" y1="8.9" x2="7.0" y2="8.9" stroke="{c}" stroke-width="1.5" stroke-linecap="round"/><circle cx="10.9" cy="8.9" r="2.25" fill="none" stroke="{c}" stroke-width="1.5"/>"#
+            ),
+        ),
+        ChromiumIconKind::InstallDesktop => (
+            "0 0 16 14",
+            format!(
+                r#"<path d="M 9.0 1.0 H 2.0 A 1.25 1.25 0 0 0 0.75 2.25 V 9.75 A 1.25 1.25 0 0 0 2.0 11.0 H 14.0 A 1.25 1.25 0 0 0 15.25 9.75 V 7.5" fill="none" stroke="{c}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><rect x="5.2" y="11.6" width="5.6" height="1.8" rx="0.5" fill="{c}"/><path d="M 12.75 0.75 V 6.6 M 10.1 4.2 L 12.75 6.85 L 15.4 4.2" fill="none" stroke="{c}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#
+            ),
+        ),
+        ChromiumIconKind::BookmarkStar => (
+            "0 0 12 12",
+            format!(
+                r#"<polygon points="6.0,0.9 7.55,4.15 11.1,4.6 8.5,7.05 9.15,10.6 6.0,8.9 2.85,10.6 3.5,7.05 0.9,4.6 4.45,4.15" fill="none" stroke="{c}" stroke-width="1.35" stroke-linejoin="round"/>"#
+            ),
+        ),
+        ChromiumIconKind::ExtensionsPuzzle => (
+            "0 0 16 16",
+            format!(
+                r#"<path d="M 6.0 3.0 A 1.85 1.85 0 0 1 9.7 3.0 H 12.5 A 0.9 0.9 0 0 1 13.4 3.9 V 6.7 A 1.85 1.85 0 0 1 13.4 10.4 V 13.8 A 0.9 0.9 0 0 1 12.5 14.7 H 3.3 A 0.9 0.9 0 0 1 2.4 13.8 V 10.6 A 2.1 2.1 0 0 0 2.4 6.5 V 3.9 A 0.9 0.9 0 0 1 3.3 3.0 Z" fill="none" stroke="{c}" stroke-width="1.5" stroke-linejoin="round"/>"#
+            ),
+        ),
+        ChromiumIconKind::MediaControl => (
+            "0 0 17 12",
+            format!(
+                r#"<line x1="0.5" y1="1.6" x2="9.5" y2="1.6" stroke="{c}" stroke-width="1.6"/><line x1="0.5" y1="5.0" x2="9.5" y2="5.0" stroke="{c}" stroke-width="1.6"/><line x1="0.5" y1="8.4" x2="6.2" y2="8.4" stroke="{c}" stroke-width="1.6"/><path d="M 12.6 9.5 V 1.6 H 16.5" fill="none" stroke="{c}" stroke-width="1.6" stroke-linecap="butt" stroke-linejoin="miter"/><circle cx="10.7" cy="9.5" r="2.2" fill="{c}"/>"#
+            ),
+        ),
+        ChromiumIconKind::MenuDots => (
+            "0 0 4 12",
+            format!(
+                r#"<circle cx="2.0" cy="1.75" r="1.25" fill="{c}"/><circle cx="2.0" cy="6.0" r="1.25" fill="{c}"/><circle cx="2.0" cy="10.25" r="1.25" fill="{c}"/>"#
+            ),
+        ),
+        ChromiumIconKind::Minimize => (
+            "0 0 12 2",
+            format!(r#"<rect x="0" y="0.25" width="12" height="1.5" fill="{c}"/>"#),
+        ),
+        ChromiumIconKind::Restore => (
+            "0 0 10 10",
+            format!(
+                r#"<rect x="2.75" y="0.75" width="6.5" height="6.5" fill="none" stroke="{c}" stroke-width="1.35"/><path d="M 0.75 2.75 V 9.25 H 7.25" fill="none" stroke="{c}" stroke-width="1.35"/>"#
+            ),
+        ),
+        ChromiumIconKind::Close => (
+            "0 0 10 10",
+            format!(
+                r#"<path d="M 0.9 0.9 L 9.1 9.1 M 9.1 0.9 L 0.9 9.1" fill="none" stroke="{c}" stroke-width="1.45" stroke-linecap="butt"/>"#
+            ),
+        ),
+        ChromiumIconKind::NewTabPlus => (
+            "0 0 10 10",
+            format!(
+                r#"<path d="M 5.0 0.2 V 9.8 M 0.2 5.0 H 9.8" fill="none" stroke="{c}" stroke-width="1.45" stroke-linecap="butt"/>"#
+            ),
+        ),
+    };
 
-    let mut child = Command::new("potrace")
-        .args(["-s", "--flat", "-t", "8", "-a", "0.9", "-O", "0.2", "-o", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&pbm);
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let svg_raw = String::from_utf8_lossy(&out.stdout);
-    let g_start = svg_raw.find("<g ")?;
-    let g_end = svg_raw.rfind("</g>")? + 4;
-    let g_body = svg_raw[g_start..g_end].replace(r##"fill="#000000""##, &format!(r#"fill="{hex_col}""#));
-
-    // Potrace outputs a `<g transform="translate(0,uh) scale(0.1,-0.1)">` in `uw x uh` coords;
-    // wrap in an `<svg viewBox="0 0 uw uh">` so it scales cleanly to the exact button box `(w, h)`!
     let svg_xml = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {uw} {uh}" width="{w}" height="{h}">{g_body}</svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" width="{iw:.1}" height="{ih:.1}">{inner}</svg>"#
     );
 
     let erase_box = (
@@ -548,7 +604,7 @@ fn trace_monochrome_icon(
         x0 + (max_fx + 2).min(w),
         y0 + (max_fy + 2).min(h),
     );
-    Some((svg_xml, bg, erase_box))
+    Some((svg_xml, bg, ink_rect, erase_box))
 }
 
 fn detect_enclosing_pill(

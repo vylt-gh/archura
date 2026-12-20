@@ -109,8 +109,8 @@
     "border-collapse", "border-spacing", "table-layout",
     "box-shadow", "text-shadow", "outline", "outline-offset", "transform", "transform-origin",
     "filter", "backdrop-filter", "clip-path", "mix-blend-mode",
-    "mask-image", "mask-size", "mask-position", "mask-repeat", "mask-composite",
-    "-webkit-mask-image", "-webkit-mask-size", "-webkit-mask-position", "-webkit-mask-repeat", "-webkit-mask-composite",
+    "mask-image", "mask-size", "mask-position", "mask-repeat", "mask-clip", "mask-origin", "mask-composite",
+    "-webkit-mask-image", "-webkit-mask-size", "-webkit-mask-position", "-webkit-mask-repeat", "-webkit-mask-clip", "-webkit-mask-origin", "-webkit-mask-composite",
     "text-decoration-line", "text-decoration-color", "text-overflow",
     "vertical-align", "object-fit", "object-position", "fill", "stroke", "stroke-width"
   ];
@@ -141,6 +141,8 @@
     "mask-size": "auto", "-webkit-mask-size": "auto",
     "mask-position": "0% 0%", "-webkit-mask-position": "0% 0%",
     "mask-repeat": "repeat", "-webkit-mask-repeat": "repeat",
+    "mask-clip": "border-box", "-webkit-mask-clip": "border-box",
+    "mask-origin": "border-box", "-webkit-mask-origin": "border-box",
     "mask-composite": "add", "-webkit-mask-composite": "source-over",
     "vertical-align": "baseline", "object-fit": "fill", "object-position": "50% 50%",
     "flex-direction": "row", "flex-wrap": "nowrap", "justify-content": "normal",
@@ -160,6 +162,7 @@
   const pendingImageUrls = new Set();
   const pendingStylesheetUrls = new Set();
   const shadowFontCssSet = new Set();
+  const placeholderCssRules = [];
   const fixedLayerChunks = [];
 
   function collectFontFacesFromSheet(sheet, fallbackBase) {
@@ -286,7 +289,7 @@
     for (let i = 0; i < BOX_PROPS.length; i++) {
       const p = BOX_PROPS[i];
       if (!hasBgImg && (p === "background-size" || p === "background-position" || p === "background-repeat" || p === "background-clip")) continue;
-      if (!hasMaskImg && (p.includes("mask-size") || p.includes("mask-position") || p.includes("mask-repeat") || p.includes("mask-composite"))) continue;
+      if (!hasMaskImg && (p.includes("mask-size") || p.includes("mask-position") || p.includes("mask-repeat") || p.includes("mask-clip") || p.includes("mask-origin") || p.includes("mask-composite"))) continue;
       if (!hasTransform && p === "transform-origin") continue;
       if (!isSvg && (p === "fill" || p === "stroke" || p === "stroke-width")) continue;
       let v = cs.getPropertyValue(p);
@@ -355,6 +358,7 @@
     const hasVisualBox = !!(
       pStyle.bg_color ||
       pStyle.bg_gradient ||
+      pStyle.stroke_gradient ||
       pStyle.border_color ||
       pStyle.border_sides ||
       (cs.boxShadow && cs.boxShadow !== "none")
@@ -362,23 +366,32 @@
 
     if (!text) {
       // Empty-content decorative/divider/rim pseudo-element (e.g. YouTube's 1x24px vertical divider `|`
-      // between Like and Dislike, or glassmorphic button rim highlight!): emit into BOTH vectorNodes AND dom_html!
+      // between Like and Dislike, or glassmorphic gradient-border rim highlight!): emit into BOTH vectorNodes AND dom_html!
       if (!hasVisualBox) return "";
       const pw = parseFloat(cs.width) || 0;
       const ph = parseFloat(cs.height) || 0;
       if (pw < 0.4 || ph < 0.4) return "";
-      if (elRect && vectorCount < MAX_VECTOR_NODES && (pStyle.bg_color || pStyle.bg_gradient || pStyle.border_color || pStyle.border_sides)) {
+      if (elRect && vectorCount < MAX_VECTOR_NODES && (pStyle.bg_color || pStyle.bg_gradient || pStyle.stroke_gradient || pStyle.border_color || pStyle.border_sides)) {
         let px = elRect.left;
         let py = elRect.top;
+        // For hollow gradient-border rims (`mask-composite: exclude` with `padding: 0.5px` + `inset: 0`),
+        // `cs.width` is the content-box width (excluding left+right padding), so use the full border-box
+        // size (`pw + padL + padR`, `ph + padT + padB`) matching `elRect`!
+        let bwBox = pw;
+        let bhBox = ph;
+        if (pStyle.stroke_gradient && cs.boxSizing === "content-box") {
+          bwBox = pw + (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+          bhBox = ph + (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+        }
         if (cs.position === "absolute" || cs.position === "fixed") {
           const lVal = parseFloat(cs.left);
           const rVal = parseFloat(cs.right);
           const tVal = parseFloat(cs.top);
           const bVal = parseFloat(cs.bottom);
           if (cs.left !== "auto" && Number.isFinite(lVal)) px = elRect.left + lVal;
-          else if (cs.right !== "auto" && Number.isFinite(rVal)) px = elRect.right - rVal - pw;
+          else if (cs.right !== "auto" && Number.isFinite(rVal)) px = elRect.right - rVal - bwBox;
           if (cs.top !== "auto" && Number.isFinite(tVal)) py = elRect.top + tVal;
-          else if (cs.bottom !== "auto" && Number.isFinite(bVal)) py = elRect.bottom - bVal - ph;
+          else if (cs.bottom !== "auto" && Number.isFinite(bVal)) py = elRect.bottom - bVal - bhBox;
           // Apply simple 2D translate from computed matrix(a, b, c, d, tx, ty)
           const tm = (cs.transform || "").match(/matrix\([^,]+,[^,]+,[^,]+,[^,]+,\s*([0-9.-]+),\s*([0-9.-]+)\)/);
           if (tm) {
@@ -386,7 +399,7 @@
             py += parseFloat(tm[2]) || 0;
           }
         }
-        const pr = { left: px, top: py, right: px + pw, bottom: py + ph, width: pw, height: ph };
+        const pr = { left: px, top: py, right: px + bwBox, bottom: py + bhBox, width: bwBox, height: bhBox };
         const cb = intersectBox(pr, clipBox);
         if (cb.width >= 0.4 && cb.height >= 0.4) {
           vectorCount += 1;
@@ -481,12 +494,25 @@
     const bl = parseFloat(cs.borderBottomLeftRadius) || 0;
     const radiiDiff = Math.abs(tl - tr) > 0.2 || Math.abs(tl - br) > 0.2 || Math.abs(tl - bl) > 0.2;
     const bgImg = cs.backgroundImage || "";
-    const bgGradient = (bgImg.includes("linear-gradient(") || bgImg.includes("radial-gradient(")) ? bgImg : null;
+    const rawGradient = (bgImg.includes("linear-gradient(") || bgImg.includes("radial-gradient(")) ? bgImg : null;
+    // Detect CSS hollow gradient-border trick (`mask-composite: exclude` / `-webkit-mask-composite: xor`
+    // with `padding > 0` and `background-image: linear-gradient(...)`, e.g. YouTube's `<yt-light-shape>::before`
+    // 1px glassmorphic rim highlight!): convert to a hollow gradient stroke instead of filling the interior!
+    const mc = (cs.getPropertyValue("mask-composite") || "") + " " + (cs.getPropertyValue("-webkit-mask-composite") || "");
+    const maxPad = Math.max(
+      parseFloat(cs.paddingTop) || 0,
+      parseFloat(cs.paddingRight) || 0,
+      parseFloat(cs.paddingBottom) || 0,
+      parseFloat(cs.paddingLeft) || 0
+    );
+    const isGradientBorderMask = !!rawGradient && maxPad > 0.1 && (mc.includes("exclude") || mc.includes("xor"));
     const blurMatch = (cs.filter || "").match(/blur\(([0-9.]+)px\)/i);
     const blurPx = blurMatch ? (parseFloat(blurMatch[1]) || 0) : 0;
     return Object.assign(extractTextStyle(cs), {
       bg_color: !isTransparent(cs.backgroundColor) ? cs.backgroundColor : null,
-      bg_gradient: bgGradient,
+      bg_gradient: isGradientBorderMask ? null : rawGradient,
+      stroke_gradient: isGradientBorderMask ? rawGradient : null,
+      stroke_gradient_width: isGradientBorderMask ? Math.max(maxPad, 1.0) : 0,
       blur_px: blurPx > 0.1 ? blurPx : 0,
       border_color: uniformBorder ? firstCol : null,
       border_width: uniformBorder ? firstW : 0,
@@ -866,7 +892,23 @@
           });
         }
       } else if (tag === "INPUT" || tag === "TEXTAREA") {
+        const isPlaceholder = !el.value && !!el.placeholder;
         const val = el.type === "password" ? "•".repeat((el.value || "").length) : (el.value || el.placeholder || "");
+        if (isPlaceholder) {
+          try {
+            const pcs = getComputedStyle(el, "::placeholder");
+            if (pcs && !isTransparent(pcs.color)) {
+              boxStyle.fg_color = pcs.color;
+              const pop = parseFloat(pcs.opacity);
+              if (Number.isFinite(pop) && pop < 0.99) {
+                boxStyle.opacity = (boxStyle.opacity || 1.0) * pop;
+              }
+              placeholderCssRules.push(
+                '[data-archura-id="' + archId + '"]::placeholder{color:' + pcs.color + ';opacity:' + (Number.isFinite(pop) ? pop : 1) + ';}'
+              );
+            }
+          } catch (_) {}
+        }
         const cb = intersectBox(rect, clipBox);
         vectorCount += 1;
         vectorNodes.push({
@@ -879,7 +921,7 @@
           style: boxStyle,
           _sk: myKey,
         });
-      } else if (boxStyle.bg_color || boxStyle.bg_gradient || boxStyle.border_color || boxStyle.border_sides) {
+      } else if (boxStyle.bg_color || boxStyle.bg_gradient || boxStyle.stroke_gradient || boxStyle.border_color || boxStyle.border_sides) {
         // For CSS `filter: blur(Npx)` sheen layers inside a rounded `overflow:hidden` pill (like YouTube's
         // `<yt-light-shape>` top-half button highlight), keep their FULL unclipped rect so SVG's
         // `<feGaussianBlur>` blurs across the exact geometry and clips cleanly to `roundedClip`!
@@ -1096,6 +1138,7 @@
     'h1, h2, h3, h4, h5, h6, p, ul, ol, li, figure, blockquote, pre, dd, dl { margin: 0; padding: 0; }\n' +
     'a { color: inherit; text-decoration: none; }\n' +
     'button, input, textarea, select { background: transparent; border: none; color: inherit; font: inherit; padding: 0; }\n' +
+    (placeholderCssRules.length > 0 ? placeholderCssRules.join("\n") + "\n" : "") +
     '.archura-clip { position: relative; width: ' + totalWidth.toFixed(1) + 'px; height: ' + totalHeight.toFixed(1) + 'px; overflow: hidden; background: ' + pageBg + '; }\n' +
     '.archura-viewport { position: absolute; left: ' + chromePadLeft.toFixed(1) + 'px; top: ' + chromePadTop.toFixed(1) + 'px; width: ' + crop.width.toFixed(1) + 'px; height: ' + crop.height.toFixed(1) + 'px; overflow: hidden; background: ' + pageBg + '; }\n' +
     '.archura-page { position: absolute; left: ' + (-sx - crop.x).toFixed(1) + 'px; top: ' + (-sy - crop.y).toFixed(1) + 'px; width: ' + vw + 'px; }\n' +

@@ -528,34 +528,6 @@ fn composite_browser_chrome_strips(
         }
     }
 
-    if pad_l > 0.5 {
-        let strip_w_px = (pad_l * sx).round().clamp(1.0, img_w);
-        let mut strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, strip_w_px, img_h), 1.0);
-        // Erase the 1px raster viewport seam on the right edge of left strip when vector border handles it
-        if let Some(frame) = vp_frame
-            && strip_img.width() >= 2
-        {
-            let bg_px = image::Rgba([frame.chrome_bg.r, frame.chrome_bg.g, frame.chrome_bg.b, 255]);
-            let seam_x = strip_img.width() - 1;
-            let start_y = vp_y_px.saturating_sub(1);
-            let end_y = (vp_y_px + vp_h_px + 2).min(strip_img.height());
-            for py in start_y..end_y {
-                strip_img.put_pixel(seam_x, py, bg_px);
-            }
-        }
-        append_chrome_strip(
-            res,
-            &strip_img,
-            "browser-chrome-left",
-            Rect::new(0.0, 0.0, pad_l, res.height),
-            sx,
-            sy,
-            a11y_chrome_root.as_ref(),
-            app_name,
-            &mut chrome_html,
-        );
-    }
-
     if pad_t > 0.5 {
         let strip_h_px = (pad_t * sy).round().clamp(1.0, img_h);
         let mut strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, img_w, strip_h_px), 1.0);
@@ -579,6 +551,49 @@ fn composite_browser_chrome_strips(
             sx,
             sy,
             a11y_chrome_root.as_ref(),
+            app_name,
+            &mut chrome_html,
+        );
+    }
+
+    if pad_l > 0.5 {
+        let strip_w_px = (pad_l * sx).round().clamp(1.0, img_w);
+        // Start left strip just below toolbar icons (`y = pad_t - 2`) when top strip exists so
+        // top-left toolbar icons (`Collapse`, `Back`, `Forward`, `Reload`) are emitted ONCE while
+        // the pinned-tabs box top border at `y = pad_t - 1` stays cleanly inside the left strip!
+        let left_y_css = if pad_t > 4.0 { pad_t - 2.0 } else { 0.0 };
+        let left_y_px = (left_y_css * sy).round().clamp(0.0, (img_h - 1.0).max(0.0));
+        let left_h_px = (img_h - left_y_px).max(1.0);
+        let mut strip_img =
+            pixels::crop_image_rect(img, Rect::new(0.0, left_y_px, strip_w_px, left_h_px), 1.0);
+        // Erase the 1px raster viewport seam on the right edge of left strip when vector border handles it
+        if let Some(frame) = vp_frame
+            && strip_img.width() >= 2
+        {
+            let bg_px = image::Rgba([frame.chrome_bg.r, frame.chrome_bg.g, frame.chrome_bg.b, 255]);
+            let seam_x = strip_img.width() - 1;
+            let start_y = vp_y_px.saturating_sub(left_y_px as u32 + 1);
+            let end_y = (vp_y_px + vp_h_px + 2)
+                .saturating_sub(left_y_px as u32)
+                .min(strip_img.height());
+            for py in start_y..end_y {
+                strip_img.put_pixel(seam_x, py, bg_px);
+            }
+        }
+        let left_a11y = a11y_chrome_root.as_ref().map(|(root, origin)| {
+            (
+                root.clone(),
+                Rect::new(origin.x, origin.y + left_y_px, origin.width, left_h_px),
+            )
+        });
+        append_chrome_strip(
+            res,
+            &strip_img,
+            "browser-chrome-left",
+            Rect::new(0.0, left_y_css, pad_l, (res.height - left_y_css).max(1.0)),
+            sx,
+            sy,
+            left_a11y.as_ref(),
             app_name,
             &mut chrome_html,
         );

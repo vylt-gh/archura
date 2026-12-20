@@ -1,5 +1,5 @@
 use crate::font_embed;
-use archura_core::{ArchuraDoc, Color, Role, TextAlign, UiNode};
+use archura_core::{ArchuraDoc, Color, Role, StyleProvenance, TextAlign, UiNode};
 use base64::Engine as _;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -248,6 +248,9 @@ fn collect_svg_defs(ui: &UiNode, doc: &ArchuraDoc, defs: &mut SvgDefs) {
     if let Some(grad) = ui.raw_attrs.get("bg_gradient") {
         defs.register_gradient(grad);
     }
+    if let Some(sgrad) = ui.raw_attrs.get("stroke_gradient") {
+        defs.register_gradient(sgrad);
+    }
     if let Some(blur_px) = ui
         .raw_attrs
         .get("blur_px")
@@ -326,10 +329,14 @@ fn emit_vector_node(
             return;
         }
 
-        // 3. Vector box background / gradient / blur / uniform or per-side borders
+        // 3. Vector box background / gradient / gradient-stroke / blur / uniform or per-side borders
         let grad_id = ui
             .raw_attrs
             .get("bg_gradient")
+            .and_then(|g| defs.lookup_gradient(g));
+        let stroke_grad_id = ui
+            .raw_attrs
+            .get("stroke_gradient")
             .and_then(|g| defs.lookup_gradient(g));
         let blur_id = ui
             .raw_attrs
@@ -339,7 +346,8 @@ fn emit_vector_node(
             .and_then(|v| defs.lookup_blur(v));
         let side_borders = parse_border_sides(ui);
         let has_fill = ui.style.bg_color.is_some() || grad_id.is_some();
-        let has_uniform_stroke = ui.style.border_color.is_some() && ui.style.border_width > 0.0;
+        let has_uniform_stroke =
+            (ui.style.border_color.is_some() && ui.style.border_width > 0.0) || stroke_grad_id.is_some();
         if has_fill || has_uniform_stroke || !side_borders.is_empty() {
             let (fill, fill_op) = if let Some(gid) = grad_id {
                 (format!("url(#{gid})"), String::new())
@@ -349,11 +357,21 @@ fn emit_vector_node(
                     None => ("none".into(), String::new()),
                 }
             };
-            let (stroke, stroke_op) = match ui.style.border_color {
-                Some(c) if has_uniform_stroke => svg_color_and_opacity(c, "stroke-opacity"),
-                _ => ("none".into(), String::new()),
+            let (stroke, stroke_op) = if let Some(sgid) = stroke_grad_id {
+                (format!("url(#{sgid})"), String::new())
+            } else {
+                match ui.style.border_color {
+                    Some(c) if has_uniform_stroke => svg_color_and_opacity(c, "stroke-opacity"),
+                    _ => ("none".into(), String::new()),
+                }
             };
-            let sw = if has_uniform_stroke {
+            let sw = if stroke_grad_id.is_some() {
+                ui.raw_attrs
+                    .get("stroke_gradient_width")
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(1.0)
+                    .max(0.5)
+            } else if has_uniform_stroke {
                 ui.style.border_width.max(1.0)
             } else {
                 0.0
@@ -383,8 +401,22 @@ fn emit_vector_node(
                 if wrap_blur_clip {
                     let _ = writeln!(out, "    <g{node_clip_attr}>");
                 }
-                if let Some(radii) = parse_asymmetric_radii(ui, b.width, b.height) {
-                    let d = rounded_rect_path(b.x, b.y, b.width, b.height, radii);
+                // For hollow gradient-border rims (`stroke_grad_id`), inset by `sw * 0.5` so the
+                // stroke stays flush inside the pill's rounded clip boundary!
+                let (bx, by, bw, bh, brx) = if stroke_grad_id.is_some() && !has_fill {
+                    let ins = sw * 0.5;
+                    (
+                        b.x + ins,
+                        b.y + ins,
+                        (b.width - sw).max(0.5),
+                        (b.height - sw).max(0.5),
+                        (rx - ins).max(0.0),
+                    )
+                } else {
+                    (b.x, b.y, b.width, b.height, rx)
+                };
+                if let Some(radii) = parse_asymmetric_radii(ui, bw, bh) {
+                    let d = rounded_rect_path(bx, by, bw, bh, radii);
                     let _ = writeln!(
                         out,
                         r#"    <path id="{id}" data-role="{role}" d="{d}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}{filter_attr}{shape_clip_attr}/>"#
@@ -392,8 +424,7 @@ fn emit_vector_node(
                 } else {
                     let _ = writeln!(
                         out,
-                        r#"    <rect id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rx:.1}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}{filter_attr}{shape_clip_attr}/>"#,
-                        b.x, b.y, b.width, b.height
+                        r#"    <rect id="{id}" data-role="{role}" x="{bx:.1}" y="{by:.1}" width="{bw:.1}" height="{bh:.1}" rx="{brx:.1}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}{filter_attr}{shape_clip_attr}/>"#
                     );
                 }
                 if wrap_blur_clip {
@@ -401,22 +432,57 @@ fn emit_vector_node(
                 }
             }
 
-            // Emit per-side border hairlines ONLY on sides that actually have a visible CSS border
-            // (e.g. YouTube's `Add a comment...` `border-bottom: 1px solid rgba(255,255,255,0.2)`!)
-            for (side, bw, col) in side_borders {
-                let (sc, sop) = svg_color_and_opacity(col, "stroke-opacity");
-                let half = bw * 0.5;
-                let (x1, y1, x2, y2) = match side {
-                    "top" => (b.x, b.y + half, b.right(), b.y + half),
-                    "bottom" => (b.x, b.bottom() - half, b.right(), b.bottom() - half),
-                    "left" => (b.x + half, b.y, b.x + half, b.bottom()),
-                    "right" => (b.right() - half, b.y, b.right() - half, b.bottom()),
-                    _ => continue,
-                };
-                let _ = writeln!(
-                    out,
-                    r#"    <line id="{id}-b-{side}" x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{sc}"{sop} stroke-width="{bw:.1}"{op_attr}{node_clip_attr}/>"#
-                );
+            // Emit per-side borders: if the box has rounded corners (e.g. YouTube's search bar with
+            // `border-radius: 40px 0 0 40px` and `top + left + bottom` borders), trace exact curved
+            // SVG `<path>` arcs along the active sides instead of sharp 90-degree `<line>`s!
+            if !side_borders.is_empty() {
+                let corner_radii = parse_all_radii(ui, b.width, b.height);
+                let has_rounding = corner_radii.iter().any(|&r| r > 0.5);
+                let uniform_sides = side_borders
+                    .iter()
+                    .all(|&(_, w, c)| (w - side_borders[0].1).abs() < 0.15 && c == side_borders[0].2);
+                if has_rounding && uniform_sides {
+                    let (_, bw_s, col_s) = side_borders[0];
+                    let has_top = side_borders.iter().any(|s| s.0 == "top");
+                    let has_right = side_borders.iter().any(|s| s.0 == "right");
+                    let has_bottom = side_borders.iter().any(|s| s.0 == "bottom");
+                    let has_left = side_borders.iter().any(|s| s.0 == "left");
+                    let half = bw_s * 0.5;
+                    let d = partial_rounded_border_path(
+                        b.x + half,
+                        b.y + half,
+                        (b.width - bw_s).max(0.5),
+                        (b.height - bw_s).max(0.5),
+                        corner_radii,
+                        has_top,
+                        has_right,
+                        has_bottom,
+                        has_left,
+                    );
+                    if !d.is_empty() {
+                        let (sc, sop) = svg_color_and_opacity(col_s, "stroke-opacity");
+                        let _ = writeln!(
+                            out,
+                            r#"    <path id="{id}-border" d="{d}" fill="none" stroke="{sc}"{sop} stroke-width="{bw_s:.1}"{op_attr}{node_clip_attr}/>"#
+                        );
+                    }
+                } else {
+                    for (side, bw_s, col_s) in side_borders {
+                        let (sc, sop) = svg_color_and_opacity(col_s, "stroke-opacity");
+                        let half = bw_s * 0.5;
+                        let (x1, y1, x2, y2) = match side {
+                            "top" => (b.x, b.y + half, b.right(), b.y + half),
+                            "bottom" => (b.x, b.bottom() - half, b.right(), b.bottom() - half),
+                            "left" => (b.x + half, b.y, b.x + half, b.bottom()),
+                            "right" => (b.right() - half, b.y, b.right() - half, b.bottom()),
+                            _ => continue,
+                        };
+                        let _ = writeln!(
+                            out,
+                            r#"    <line id="{id}-b-{side}" x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{sc}"{sop} stroke-width="{bw_s:.1}"{op_attr}{node_clip_attr}/>"#
+                        );
+                    }
+                }
             }
         }
 
@@ -544,7 +610,16 @@ fn emit_text_element(
     let (anchor, tx) = match ui.style.text_align {
         TextAlign::Center => ("middle", b.x + b.width * 0.5),
         TextAlign::Right => ("end", b.right() - 2.0),
-        TextAlign::Left => ("start", b.x + if matches!(ui.role, Role::Button | Role::Input) { 6.0 } else { 0.0 }),
+        TextAlign::Left => (
+            "start",
+            b.x + if matches!(ui.role, Role::Button | Role::Input)
+                && ui.style.provenance != StyleProvenance::ExactDom
+            {
+                6.0
+            } else {
+                0.0
+            },
+        ),
     };
 
     let clip_attr = defs
@@ -937,6 +1012,126 @@ fn parse_gradient_stop(raw: &str) -> Option<(Color, Option<f32>)> {
         .and_then(|tok| tok.strip_suffix('%'))
         .and_then(|n| n.parse::<f32>().ok());
     Some((color, pos))
+}
+
+fn parse_all_radii(ui: &UiNode, w: f32, h: f32) -> [f32; 4] {
+    let max_r = (w.min(h) * 0.5).max(0.0);
+    if let Some(raw) = ui.raw_attrs.get("border_radii") {
+        let vals: Vec<f32> = raw
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok())
+            .collect();
+        if vals.len() == 4 {
+            return [
+                vals[0].clamp(0.0, max_r),
+                vals[1].clamp(0.0, max_r),
+                vals[2].clamp(0.0, max_r),
+                vals[3].clamp(0.0, max_r),
+            ];
+        }
+    }
+    let r = ui.style.border_radius.clamp(0.0, max_r);
+    [r; 4]
+}
+
+/// Generates an SVG `<path>` tracing ONLY the active subset of `(top, right, bottom, left)` edges
+/// while faithfully following per-corner rounded arcs `[tl, tr, br, bl]` (e.g. YouTube's search bar
+/// with `border-radius: 40px 0 0 40px` and `top + left + bottom` borders).
+#[allow(clippy::too_many_arguments)]
+fn partial_rounded_border_path(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    [tl, tr, br, bl]: [f32; 4],
+    top: bool,
+    right: bool,
+    bottom: bool,
+    left: bool,
+) -> String {
+    let x2 = x + w;
+    let y2 = y + h;
+    // Traverse clockwise around the 4 sides + 4 corner arcs, emitting continuous subpaths
+    // for every maximal run of active edges (and their joining corner arcs).
+    let active = [top, right, bottom, left];
+    if active.iter().all(|&a| !a) {
+        return String::new();
+    }
+    let mut d = String::with_capacity(128);
+    // Find starting edge right after a gap (or 0 if all 4 are active)
+    let start_edge = (0..4)
+        .find(|&i| active[i] && !active[(i + 3) % 4])
+        .unwrap_or(0);
+
+    let mut visited = [false; 4];
+    for step in 0..4 {
+        let e = (start_edge + step) % 4;
+        if !active[e] || visited[e] {
+            continue;
+        }
+        // Start a new continuous subpath at edge `e`
+        let mut cur = e;
+        let mut first = true;
+        while active[cur] && !visited[cur] {
+            visited[cur] = true;
+            let prev_active = active[(cur + 3) % 4];
+            let next_active = active[(cur + 1) % 4];
+            match cur {
+                0 => {
+                    // Top edge (left -> right)
+                    let sx = if prev_active { x + tl } else { x };
+                    let ex = if next_active { x2 - tr } else { x2 };
+                    if first {
+                        let _ = write!(d, "M {sx:.1} {y:.1}");
+                    } else if tl > 0.05 {
+                        let _ = write!(d, " A {tl:.1} {tl:.1} 0 0 1 {sx:.1} {y:.1}");
+                    }
+                    let _ = write!(d, " H {ex:.1}");
+                }
+                1 => {
+                    // Right edge (top -> bottom)
+                    let sy = if prev_active { y + tr } else { y };
+                    let ey = if next_active { y2 - br } else { y2 };
+                    if first {
+                        let _ = write!(d, "M {x2:.1} {sy:.1}");
+                    } else if tr > 0.05 {
+                        let _ = write!(d, " A {tr:.1} {tr:.1} 0 0 1 {x2:.1} {sy:.1}");
+                    }
+                    let _ = write!(d, " V {ey:.1}");
+                }
+                2 => {
+                    // Bottom edge (right -> left)
+                    let sx = if prev_active { x2 - br } else { x2 };
+                    let ex = if next_active { x + bl } else { x };
+                    if first {
+                        let _ = write!(d, "M {sx:.1} {y2:.1}");
+                    } else if br > 0.05 {
+                        let _ = write!(d, " A {br:.1} {br:.1} 0 0 1 {sx:.1} {y2:.1}");
+                    }
+                    let _ = write!(d, " H {ex:.1}");
+                }
+                3 => {
+                    // Left edge (bottom -> top)
+                    let sy = if prev_active { y2 - bl } else { y2 };
+                    let ey = if next_active { y + tl } else { y };
+                    if first {
+                        let _ = write!(d, "M {x:.1} {sy:.1}");
+                    } else if bl > 0.05 {
+                        let _ = write!(d, " A {bl:.1} {bl:.1} 0 0 1 {x:.1} {sy:.1}");
+                    }
+                    let _ = write!(d, " V {ey:.1}");
+                }
+                _ => {}
+            }
+            first = false;
+            cur = (cur + 1) % 4;
+        }
+        if first {
+            continue;
+        }
+        d.push(' ');
+    }
+    d.trim().to_string()
 }
 
 fn parse_asymmetric_radii(ui: &UiNode, w: f32, h: f32) -> Option<[f32; 4]> {

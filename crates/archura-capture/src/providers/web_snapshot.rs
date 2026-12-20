@@ -70,6 +70,10 @@ pub struct WebStyle {
     #[serde(default)]
     pub bg_gradient: Option<String>,
     #[serde(default)]
+    pub stroke_gradient: Option<String>,
+    #[serde(default)]
+    pub stroke_gradient_width: f32,
+    #[serde(default)]
     pub blur_px: f32,
     #[serde(default)]
     pub fg_color: Option<String>,
@@ -235,6 +239,17 @@ pub fn snapshot_to_result(
             && !grad.is_empty()
         {
             node.raw_attrs.insert("bg_gradient".into(), grad);
+        }
+        if let Some(sgrad) = vn.style.stroke_gradient
+            && !sgrad.is_empty()
+        {
+            node.raw_attrs.insert("stroke_gradient".into(), sgrad);
+            if vn.style.stroke_gradient_width > 0.1 {
+                node.raw_attrs.insert(
+                    "stroke_gradient_width".into(),
+                    format!("{:.1}", vn.style.stroke_gradient_width),
+                );
+            }
         }
         if vn.style.blur_px > 0.1 {
             node.raw_attrs
