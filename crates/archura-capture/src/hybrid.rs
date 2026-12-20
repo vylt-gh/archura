@@ -357,8 +357,11 @@ fn measure_text_ink(
     h: u32,
     bg: Color,
 ) -> Option<InkMetrics> {
-    let inset_x = (w / 16).min(3);
-    let inset_y = (h / 12).min(2);
+    // For single-line controls (tabs, buttons, URL bars with h <= 36), scan from the exact box
+    // boundary (inset_x = 0) so glyphs flush at the left edge (e.g. Helium's `y` at x=961) are
+    // measured and cleanly erased with zero ghosting!
+    let inset_x = if h <= 36 { 0 } else { (w / 16).min(3) };
+    let inset_y = if h <= 36 { 0 } else { (h / 12).min(2) };
     let x0 = x + inset_x;
     let y0 = y + inset_y;
     let x1 = x + w.saturating_sub(inset_x);

@@ -1,3 +1,4 @@
+pub mod chrome_vector;
 pub mod compositor;
 pub mod fonts;
 pub mod hybrid;
@@ -81,19 +82,33 @@ pub fn capture_document(req: &CaptureRequest) -> Result<ArchuraDoc> {
                 .as_deref()
                 .and_then(compositor::find_window_by_query)
                 .or_else(compositor::query_active_window);
+            let full_browser_crop = target
+                .as_ref()
+                .filter(|t| t.is_browser())
+                .map(|t| {
+                    let wr = t.effective_rect();
+                    Rect::new(0.0, 0.0, wr.width.max(1.0), wr.height.max(1.0))
+                });
             capture_target_window(
                 target,
                 CaptureMode::WindowPick,
-                None,
+                full_browser_crop,
                 req.pre_captured_pixels.clone(),
             )
         }
         CaptureMode::ActiveWindow => {
             let target = compositor::query_active_window();
+            let full_browser_crop = target
+                .as_ref()
+                .filter(|t| t.is_browser())
+                .map(|t| {
+                    let wr = t.effective_rect();
+                    Rect::new(0.0, 0.0, wr.width.max(1.0), wr.height.max(1.0))
+                });
             capture_target_window(
                 target,
                 CaptureMode::ActiveWindow,
-                None,
+                full_browser_crop,
                 req.pre_captured_pixels.clone(),
             )
         }
@@ -426,9 +441,108 @@ fn composite_browser_chrome_strips(
 
     let mut chrome_html = String::new();
 
+    // Detect browser rounded content viewport frame (e.g. Helium's 8px rounded `#353737` hairline
+    // border separating the sidebar/toolbar chrome from the webpage!)
+    let content_w_css: f32 = res
+        .root
+        .raw_attrs
+        .get("viewport_content_width")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or((res.width - pad_l).max(1.0));
+    let content_h_css: f32 = res
+        .root
+        .raw_attrs
+        .get("viewport_content_height")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or((res.height - pad_t).max(1.0));
+    let vp_x_px = (pad_l * sx).round() as u32;
+    let vp_y_px = (pad_t * sy).round() as u32;
+    let vp_w_px = (content_w_css * sx).round().clamp(1.0, img_w) as u32;
+    let vp_h_px = (content_h_css * sy).round().clamp(1.0, img_h) as u32;
+    let vp_frame = chrome_vector::detect_viewport_frame(img, vp_x_px, vp_y_px, vp_w_px, vp_h_px);
+
+    if let Some(frame) = vp_frame {
+        let r_css = frame.radius_px / sy.max(1.0);
+        // Set outer canvas background to exact chrome background color so right/bottom frame edges
+        // and the 4 outer corner triangles around the rounded webpage are 100% pure lossless vector!
+        let page_bg = res
+            .root
+            .style
+            .bg_color
+            .unwrap_or(archura_core::Color::rgb(255, 255, 255));
+        res.root.style.bg_color = Some(frame.chrome_bg);
+        let mut page_bg_node = archura_core::UiNode::new(
+            "web-page-bg",
+            archura_core::Role::Panel,
+            Rect::new(pad_l, pad_t, content_w_css, content_h_css),
+        );
+        page_bg_node.style.bg_color = Some(page_bg);
+        res.root.children.insert(0, page_bg_node);
+
+        res.root.raw_attrs.insert(
+            "viewport_clip".into(),
+            format!(
+                "{pad_l:.1},{pad_t:.1},{content_w_css:.1},{content_h_css:.1},{r_css:.1}"
+            ),
+        );
+        // Crisp 1px lossless vector rounded separator border painted ON TOP of chrome + webpage!
+        let mut border_node = archura_core::UiNode::new(
+            "browser-viewport-border",
+            archura_core::Role::Panel,
+            Rect::new(
+                pad_l - 0.5,
+                pad_t - 0.5,
+                content_w_css + 1.0,
+                content_h_css + 1.0,
+            ),
+        );
+        border_node.style.border_color = Some(frame.border_color);
+        border_node.style.border_width = 1.0;
+        border_node.style.border_radius = if r_css > 0.5 { r_css + 0.5 } else { 0.0 };
+        border_node.raw_attrs.insert("chrome_layer".into(), "1".into());
+        border_node.raw_attrs.insert("chrome_overlay".into(), "1".into());
+        res.root.children.push(border_node);
+
+        // Update HTML `.archura-clip` bg & `.archura-viewport` rounded corners + crisp 1px border ring
+        if let Some(ref mut html) = res.dom_html {
+            let cbg_css = frame.chrome_bg.to_css();
+            let bcol_css = frame.border_color.to_css();
+            if r_css > 0.5 {
+                *html = html.replace(
+                    ".archura-viewport { ",
+                    &format!(".archura-viewport {{ border-radius: {r_css:.1}px; "),
+                );
+            }
+            *html = html.replace(
+                ".archura-clip { position: relative; ",
+                &format!(".archura-clip {{ position: relative; background: {cbg_css} !important; "),
+            );
+            chrome_html.push_str(&format!(
+                "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;border:1px solid {bcol_css};border-radius:{:.1}px;box-sizing:border-box;pointer-events:none;z-index:2147483647;\"></div>",
+                pad_l - 1.0,
+                pad_t - 1.0,
+                content_w_css + 2.0,
+                content_h_css + 2.0,
+                if r_css > 0.5 { r_css + 1.0 } else { 0.0 }
+            ));
+        }
+    }
+
     if pad_l > 0.5 {
         let strip_w_px = (pad_l * sx).round().clamp(1.0, img_w);
-        let strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, strip_w_px, img_h), 1.0);
+        let mut strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, strip_w_px, img_h), 1.0);
+        // Erase the 1px raster viewport seam on the right edge of left strip when vector border handles it
+        if let Some(frame) = vp_frame
+            && strip_img.width() >= 2
+        {
+            let bg_px = image::Rgba([frame.chrome_bg.r, frame.chrome_bg.g, frame.chrome_bg.b, 255]);
+            let seam_x = strip_img.width() - 1;
+            let start_y = vp_y_px.saturating_sub(1);
+            let end_y = (vp_y_px + vp_h_px + 2).min(strip_img.height());
+            for py in start_y..end_y {
+                strip_img.put_pixel(seam_x, py, bg_px);
+            }
+        }
         append_chrome_strip(
             res,
             &strip_img,
@@ -444,7 +558,19 @@ fn composite_browser_chrome_strips(
 
     if pad_t > 0.5 {
         let strip_h_px = (pad_t * sy).round().clamp(1.0, img_h);
-        let strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, img_w, strip_h_px), 1.0);
+        let mut strip_img = pixels::crop_image_rect(img, Rect::new(0.0, 0.0, img_w, strip_h_px), 1.0);
+        // Erase the 1px raster viewport seam on the bottom edge of top strip when vector border handles it
+        if let Some(frame) = vp_frame
+            && strip_img.height() >= 2
+        {
+            let bg_px = image::Rgba([frame.chrome_bg.r, frame.chrome_bg.g, frame.chrome_bg.b, 255]);
+            let seam_y = strip_img.height() - 1;
+            let start_x = vp_x_px.saturating_sub(1);
+            let end_x = (vp_x_px + vp_w_px + 2).min(strip_img.width());
+            for px in start_x..end_x {
+                strip_img.put_pixel(px, seam_y, bg_px);
+            }
+        }
         append_chrome_strip(
             res,
             &strip_img,
@@ -497,11 +623,32 @@ fn append_chrome_strip(
         if !strip_tree.children.is_empty() {
             let (mut merged_root, mut merged_assets, _, _, _) =
                 hybrid::merge_tree_with_pixels(Some(strip_tree), Some(strip_img), 1.0, app_name);
-            // Emit cleaned chrome background (text interiors erased cleanly!) + real vector <text> nodes!
+            // Emit cleaned chrome background (text interiors erased cleanly!) + lossless vector
+            // chrome pills, hairline boxes, monochrome UI icons, and real editable <text> nodes!
             if let Some(clean_chrome_png) = merged_assets.remove(archura_core::CHROME_ASSET_ID) {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&clean_chrome_png);
+                let mut vec_nodes: Vec<archura_core::UiNode> = Vec::new();
+                let mut vec_html = String::new();
+                let final_chrome_png = if let Ok(dyn_img) = image::load_from_memory(&clean_chrome_png) {
+                    let mut chrome_rgba = dyn_img.to_rgba8();
+                    chrome_vector::vectorize_chrome_strip(
+                        a11y_root,
+                        crop_origin_screen.x,
+                        crop_origin_screen.y,
+                        strip_rect_css,
+                        sx,
+                        sy,
+                        &mut chrome_rgba,
+                        &mut vec_nodes,
+                        &mut vec_html,
+                    );
+                    pixels::encode_png_fast(&chrome_rgba).unwrap_or(clean_chrome_png)
+                } else {
+                    clean_chrome_png
+                };
+
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&final_chrome_png);
                 let bg_aid = format!("{aid}-bg");
-                res.assets.insert(bg_aid.clone(), clean_chrome_png);
+                res.assets.insert(bg_aid.clone(), final_chrome_png);
                 let mut bg_node = archura_core::UiNode::new(
                     bg_aid.clone(),
                     archura_core::Role::Image,
@@ -509,10 +656,14 @@ fn append_chrome_strip(
                 );
                 bg_node.source = archura_core::ContentSource::HybridImage { asset_id: bg_aid };
                 bg_node.raw_attrs.insert("object_fit".into(), "fill".into());
+                bg_node.raw_attrs.insert("chrome_layer".into(), "1".into());
                 res.root.children.push(bg_node);
 
+                // Push vectorized pills, hairline border boxes, and monochrome toolbar icons above bg
+                res.root.children.extend(vec_nodes);
+
                 chrome_html.push_str(&format!(
-                    "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;overflow:hidden;z-index:2147483647;pointer-events:none;\"><img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;inset:0;width:100%;height:100%;display:block;\"/>",
+                    "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;overflow:hidden;z-index:2147483646;pointer-events:none;\"><img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;inset:0;width:100%;height:100%;display:block;\"/>{vec_html}",
                     strip_rect_css.x, strip_rect_css.y, strip_rect_css.width, strip_rect_css.height
                 ));
 
@@ -524,6 +675,7 @@ fn append_chrome_strip(
                     let Some(txt) = leaf.display_text().map(str::to_string) else {
                         continue;
                     };
+                    let raw_px_bounds = leaf.bounds;
                     // Snap left edge to exact first ink pixel measured on the real screenshot!
                     if let Some(ix) = leaf
                         .raw_attrs
@@ -534,6 +686,21 @@ fn append_chrome_strip(
                     {
                         leaf.bounds.x += ix;
                         leaf.bounds.width -= ix;
+                    }
+                    // Detect authentic two-tone omnibox styling (brighter domain + dimmer path) on URL bars
+                    let two_tone = if leaf.role == archura_core::Role::Input {
+                        chrome_vector::detect_url_two_tone(strip_img, raw_px_bounds, &txt)
+                    } else {
+                        None
+                    };
+                    if let Some((split_idx, dom_col, path_col)) = two_tone {
+                        leaf.style.fg_color = Some(dom_col);
+                        leaf.raw_attrs
+                            .insert("url_domain_end".into(), split_idx.to_string());
+                        leaf.raw_attrs.insert(
+                            "url_path_color".into(),
+                            format!("#{:02x}{:02x}{:02x}", path_col.r, path_col.g, path_col.b),
+                        );
                     }
                     leaf.bounds.x = strip_rect_css.x + leaf.bounds.x / sx;
                     leaf.bounds.y = strip_rect_css.y + leaf.bounds.y / sy;
@@ -547,6 +714,7 @@ fn append_chrome_strip(
                     if matches!(leaf.role, archura_core::Role::Input | archura_core::Role::Button) {
                         leaf.role = archura_core::Role::Text;
                     }
+                    leaf.raw_attrs.insert("chrome_layer".into(), "1".into());
                     // Clip long tab/URL titles strictly to their chrome box in SVG so they never spill onto the webpage!
                     leaf.raw_attrs.insert(
                         "clip_bounds".into(),
@@ -565,12 +733,23 @@ fn append_chrome_strip(
                         .font_family
                         .as_deref()
                         .unwrap_or("Noto Sans, sans-serif");
-                    let esc_txt = txt
-                        .replace('&', "&amp;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;");
+                    let esc_html = |s: &str| {
+                        s.replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;")
+                    };
+                    let inner_html = if let Some((split_idx, _, path_col)) = two_tone {
+                        let d_part = esc_html(&txt[..split_idx]);
+                        let p_part = esc_html(&txt[split_idx..]);
+                        format!(
+                            "{d_part}<span style=\"color:{};\">{p_part}</span>",
+                            path_col.to_css()
+                        )
+                    } else {
+                        esc_html(&txt)
+                    };
                     chrome_html.push_str(&format!(
-                        "<span style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam};font-size:{:.1}px;font-weight:{};line-height:{:.1}px;white-space:nowrap;overflow:hidden;\">{esc_txt}</span>",
+                        "<span style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam};font-size:{:.1}px;font-weight:{};line-height:{:.1}px;white-space:nowrap;overflow:hidden;\">{inner_html}</span>",
                         leaf.bounds.x - strip_rect_css.x,
                         leaf.bounds.y - strip_rect_css.y,
                         leaf.bounds.width,
@@ -600,9 +779,10 @@ fn append_chrome_strip(
             asset_id: aid.to_string(),
         };
         node.raw_attrs.insert("object_fit".into(), "fill".into());
+        node.raw_attrs.insert("chrome_layer".into(), "1".into());
         res.root.children.push(node);
         chrome_html.push_str(&format!(
-            "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;z-index:2147483647;pointer-events:none;\"/>",
+            "<img src=\"data:image/png;base64,{b64}\" style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:block;z-index:2147483646;pointer-events:none;\"/>",
             strip_rect_css.x, strip_rect_css.y, strip_rect_css.width, strip_rect_css.height
         ));
     }
@@ -697,13 +877,10 @@ fn collect_a11y_chrome_leaves(
                 leaf.style.font_size = 13.0;
                 leaf.raw_attrs.insert("erase_full_text_span".into(), "1".into());
             } else if node.role == archura_core::Role::Input {
-                leaf.style.font_size = 13.5;
-                // Keep URL bar inset 4px from left/right pill edges so measure_text_ink detects
-                // centered URL text cleanly (e.g. Helium's centered omnibox)!
-                if leaf.bounds.width > 40.0 {
-                    leaf.bounds.x += 4.0;
-                    leaf.bounds.width -= 8.0;
-                }
+                leaf.style.font_size = 13.7;
+                // Do NOT shift leaf.bounds.x inward (AT-SPI2's entry rect starts flush at the first
+                // glyph, e.g. x=961 for Helium's omnibox); erase the full span so zero ghosting remains!
+                leaf.raw_attrs.insert("erase_full_text_span".into(), "1".into());
             }
             out.push(leaf);
         }

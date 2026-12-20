@@ -35,6 +35,10 @@ pub struct WebViewport {
     pub chrome_pad_left: f32,
     #[serde(default)]
     pub chrome_pad_top: f32,
+    #[serde(default)]
+    pub content_width: f32,
+    #[serde(default)]
+    pub content_height: f32,
     #[serde(default = "default_one")]
     pub dpr: f32,
 }
@@ -52,15 +56,29 @@ pub struct WebRect {
 }
 
 #[derive(Debug, Deserialize, Default)]
+pub struct WebBorderSide {
+    #[serde(default)]
+    pub width: f32,
+    #[serde(default)]
+    pub color: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
 pub struct WebStyle {
     #[serde(default)]
     pub bg_color: Option<String>,
+    #[serde(default)]
+    pub bg_gradient: Option<String>,
+    #[serde(default)]
+    pub blur_px: f32,
     #[serde(default)]
     pub fg_color: Option<String>,
     #[serde(default)]
     pub border_color: Option<String>,
     #[serde(default)]
     pub border_width: f32,
+    #[serde(default)]
+    pub border_sides: Option<HashMap<String, WebBorderSide>>,
     #[serde(default)]
     pub border_radius: f32,
     #[serde(default)]
@@ -109,6 +127,10 @@ pub struct WebVectorNode {
     pub asset_id: Option<String>,
     #[serde(default)]
     pub object_fit: Option<String>,
+    #[serde(default)]
+    pub clip_bounds: Option<WebRect>,
+    #[serde(default)]
+    pub clip_radii: Option<[f32; 4]>,
 }
 
 /// Converts a live JS `WebSnapshotPayload` into Archura's unified `DomCaptureResult`.
@@ -147,6 +169,18 @@ pub fn snapshot_to_result(
         root.raw_attrs.insert(
             "chrome_pad_top".into(),
             format!("{:.2}", snap.viewport.chrome_pad_top),
+        );
+    }
+    if snap.viewport.content_width > 0.5 {
+        root.raw_attrs.insert(
+            "viewport_content_width".into(),
+            format!("{:.2}", snap.viewport.content_width),
+        );
+    }
+    if snap.viewport.content_height > 0.5 {
+        root.raw_attrs.insert(
+            "viewport_content_height".into(),
+            format!("{:.2}", snap.viewport.content_height),
         );
     }
 
@@ -196,6 +230,42 @@ pub fn snapshot_to_result(
                 "border_radii".into(),
                 format!("{:.1},{:.1},{:.1},{:.1}", radii[0], radii[1], radii[2], radii[3]),
             );
+        }
+        if let Some(grad) = vn.style.bg_gradient
+            && !grad.is_empty()
+        {
+            node.raw_attrs.insert("bg_gradient".into(), grad);
+        }
+        if vn.style.blur_px > 0.1 {
+            node.raw_attrs
+                .insert("blur_px".into(), format!("{:.1}", vn.style.blur_px));
+        }
+        if let Some(sides) = vn.style.border_sides {
+            for (side, bs) in sides {
+                if bs.width > 0.1
+                    && let Some(c) = Color::parse_css(&bs.color)
+                {
+                    node.raw_attrs.insert(
+                        format!("border_side_{side}"),
+                        format!("{:.1}|{},{},{},{}", bs.width, c.r, c.g, c.b, c.a),
+                    );
+                }
+            }
+        }
+        if let Some(cb) = vn.clip_bounds
+            && cb.width > 0.5
+            && cb.height > 0.5
+        {
+            node.raw_attrs.insert(
+                "clip_bounds".into(),
+                format!("{:.1},{:.1},{:.1},{:.1}", cb.x, cb.y, cb.width, cb.height),
+            );
+            if let Some(cr) = vn.clip_radii {
+                node.raw_attrs.insert(
+                    "clip_radii".into(),
+                    format!("{:.1},{:.1},{:.1},{:.1}", cr[0], cr[1], cr[2], cr[3]),
+                );
+            }
         }
         if let Some(fit) = vn.object_fit {
             node.raw_attrs.insert("object_fit".into(), fit);

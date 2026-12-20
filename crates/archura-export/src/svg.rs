@@ -20,20 +20,52 @@ pub fn render_svg(doc: &ArchuraDoc) -> String {
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 {w:.1} {h:.1}" width="{w:.0}" height="{h:.0}">"#
     );
 
-    // Embed real @font-face font binaries, viewport clipPath, and rounded/circular image clipPaths inside <defs>
+    // Embed real @font-face font binaries, viewport clipPath, deduplicated rounded clipPaths,
+    // CSS linear/radial gradients, and Gaussian blur filters inside <defs>
     let embedded_fonts = font_embed::build_embedded_fonts(doc);
-    let mut img_clips: Vec<(String, f32, f32, f32, f32, f32)> = Vec::new();
-    collect_rounded_image_clips(&doc.root, doc, &mut img_clips);
+    let mut defs = SvgDefs::default();
+    collect_svg_defs(&doc.root, doc, &mut defs);
 
     let _ = writeln!(out, "  <defs>");
     let _ = writeln!(
         out,
         r#"    <clipPath id="archura-viewport"><rect x="0" y="0" width="{w:.1}" height="{h:.1}"/></clipPath>"#
     );
-    for (clip_id, x, y, iw, ih, rx) in &img_clips {
+    if let Some((vx, vy, vw, vh, vr)) = parse_viewport_clip(&doc.root) {
         let _ = writeln!(
             out,
-            r#"    <clipPath id="{clip_id}"><rect x="{x:.1}" y="{y:.1}" width="{iw:.1}" height="{ih:.1}" rx="{rx:.1}" ry="{rx:.1}"/></clipPath>"#
+            r#"    <clipPath id="archura-web-viewport"><rect x="{vx:.1}" y="{vy:.1}" width="{vw:.1}" height="{vh:.1}" rx="{vr:.1}" ry="{vr:.1}"/></clipPath>"#
+        );
+    }
+    for (clip_id, x, y, iw, ih, radii) in &defs.clips {
+        let uniform = (radii[0] - radii[1]).abs() < 0.2
+            && (radii[0] - radii[2]).abs() < 0.2
+            && (radii[0] - radii[3]).abs() < 0.2;
+        if uniform {
+            let rx = radii[0].clamp(0.0, iw.min(*ih) * 0.5);
+            let _ = writeln!(
+                out,
+                r#"    <clipPath id="{clip_id}"><rect x="{x:.1}" y="{y:.1}" width="{iw:.1}" height="{ih:.1}" rx="{rx:.1}" ry="{rx:.1}"/></clipPath>"#
+            );
+        } else {
+            let max_r = (iw.min(*ih) * 0.5).max(0.0);
+            let r = [
+                radii[0].clamp(0.0, max_r),
+                radii[1].clamp(0.0, max_r),
+                radii[2].clamp(0.0, max_r),
+                radii[3].clamp(0.0, max_r),
+            ];
+            let d = rounded_rect_path(*x, *y, *iw, *ih, r);
+            let _ = writeln!(out, r#"    <clipPath id="{clip_id}"><path d="{d}"/></clipPath>"#);
+        }
+    }
+    for grad_xml in &defs.gradient_xmls {
+        let _ = writeln!(out, "    {grad_xml}");
+    }
+    for (fid, std_dev) in &defs.blur_filters {
+        let _ = writeln!(
+            out,
+            r#"    <filter id="{fid}" x="-100%" y="-100%" width="300%" height="300%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="{std_dev:.1}"/></filter>"#
         );
     }
     if !embedded_fonts.css.trim().is_empty() {
@@ -68,17 +100,137 @@ pub fn render_svg(doc: &ArchuraDoc) -> String {
 
     // Pure layered vector DOM mode (Browser Bridge, CDP, Firefox BiDi, Terminal, or pure AT-SPI)
     let _ = writeln!(out, r#"  <g id="dom-layers" clip-path="url(#archura-viewport)">"#);
-    emit_vector_node(&doc.root, doc, true, &embedded_fonts.stack_rewrites, &mut out);
+    if parse_viewport_clip(&doc.root).is_some() {
+        // Browser chrome + rounded content viewport mode:
+        // 1) Chrome layers (`chrome_layer == "1"`) paint outside the rounded viewport clip,
+        // 2) Webpage DOM nodes paint clipped cleanly inside `#archura-web-viewport` (rounded corners!),
+        // 3) Chrome overlays (`chrome_overlay == "1"`, e.g. crisp 1px rounded viewport frame border) paint on top!
+        for child in &doc.root.children {
+            if child.raw_attrs.get("chrome_layer").map(String::as_str) == Some("1")
+                && child.raw_attrs.get("chrome_overlay").map(String::as_str) != Some("1")
+            {
+                emit_vector_node(child, doc, false, &embedded_fonts.stack_rewrites, &defs, &mut out);
+            }
+        }
+        let _ = writeln!(out, r#"    <g id="web-viewport" clip-path="url(#archura-web-viewport)">"#);
+        for child in &doc.root.children {
+            if child.raw_attrs.get("chrome_layer").map(String::as_str) != Some("1")
+                && child.raw_attrs.get("chrome_overlay").map(String::as_str) != Some("1")
+            {
+                emit_vector_node(child, doc, false, &embedded_fonts.stack_rewrites, &defs, &mut out);
+            }
+        }
+        let _ = writeln!(out, "    </g>");
+        for child in &doc.root.children {
+            if child.raw_attrs.get("chrome_overlay").map(String::as_str) == Some("1") {
+                emit_vector_node(child, doc, false, &embedded_fonts.stack_rewrites, &defs, &mut out);
+            }
+        }
+    } else {
+        emit_vector_node(&doc.root, doc, true, &embedded_fonts.stack_rewrites, &defs, &mut out);
+    }
     let _ = writeln!(out, "  </g>");
     out.push_str("</svg>\n");
     out
 }
 
-fn collect_rounded_image_clips(
-    ui: &UiNode,
-    doc: &ArchuraDoc,
-    out: &mut Vec<(String, f32, f32, f32, f32, f32)>,
-) {
+#[derive(Default)]
+struct SvgDefs {
+    clips: Vec<(String, f32, f32, f32, f32, [f32; 4])>,
+    clip_map: HashMap<String, String>,
+    gradient_xmls: Vec<String>,
+    gradient_map: HashMap<String, String>,
+    blur_filters: Vec<(String, f32)>,
+    blur_map: HashMap<String, String>,
+}
+
+impl SvgDefs {
+    fn register_clip(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> String {
+        let key = format!(
+            "{x:.1},{y:.1},{w:.1},{h:.1}|{:.1},{:.1},{:.1},{:.1}",
+            radii[0], radii[1], radii[2], radii[3]
+        );
+        if let Some(id) = self.clip_map.get(&key) {
+            return id.clone();
+        }
+        let id = format!("clip-{}", self.clips.len() + 1);
+        self.clips.push((id.clone(), x, y, w, h, radii));
+        self.clip_map.insert(key, id.clone());
+        id
+    }
+
+    fn lookup_clip(&self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<&str> {
+        let key = format!(
+            "{x:.1},{y:.1},{w:.1},{h:.1}|{:.1},{:.1},{:.1},{:.1}",
+            radii[0], radii[1], radii[2], radii[3]
+        );
+        self.clip_map.get(&key).map(String::as_str)
+    }
+
+    fn register_gradient(&mut self, css_grad: &str) -> Option<String> {
+        if let Some(id) = self.gradient_map.get(css_grad) {
+            return Some(id.clone());
+        }
+        let id = format!("grad-{}", self.gradient_xmls.len() + 1);
+        let xml = css_gradient_to_svg_def(&id, css_grad)?;
+        self.gradient_xmls.push(xml);
+        self.gradient_map.insert(css_grad.to_string(), id.clone());
+        Some(id)
+    }
+
+    fn lookup_gradient(&self, css_grad: &str) -> Option<&str> {
+        self.gradient_map.get(css_grad).map(String::as_str)
+    }
+
+    fn register_blur(&mut self, blur_px: f32) -> String {
+        let key = format!("{blur_px:.1}");
+        if let Some(id) = self.blur_map.get(&key) {
+            return id.clone();
+        }
+        let id = format!("blur-{}", self.blur_filters.len() + 1);
+        self.blur_filters.push((id.clone(), blur_px));
+        self.blur_map.insert(key, id.clone());
+        id
+    }
+
+    fn lookup_blur(&self, blur_px: f32) -> Option<&str> {
+        let key = format!("{blur_px:.1}");
+        self.blur_map.get(&key).map(String::as_str)
+    }
+}
+
+fn parse_viewport_clip(root: &UiNode) -> Option<(f32, f32, f32, f32, f32)> {
+    let raw = root.raw_attrs.get("viewport_clip")?;
+    let v: Vec<f32> = raw.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if v.len() == 5 && v[2] > 1.0 && v[3] > 1.0 {
+        Some((v[0], v[1], v[2], v[3], v[4].max(0.0)))
+    } else {
+        None
+    }
+}
+
+fn parse_node_clip(ui: &UiNode) -> Option<(f32, f32, f32, f32, [f32; 4])> {
+    let cb = ui.raw_attrs.get("clip_bounds")?;
+    let nums: Vec<f32> = cb.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if nums.len() != 4 || nums[2] <= 0.5 || nums[3] <= 0.5 {
+        return None;
+    }
+    let radii = ui
+        .raw_attrs
+        .get("clip_radii")
+        .and_then(|s| {
+            let rv: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if rv.len() == 4 {
+                Some([rv[0], rv[1], rv[2], rv[3]])
+            } else {
+                None
+            }
+        })
+        .unwrap_or([0.0; 4]);
+    Some((nums[0], nums[1], nums[2], nums[3], radii))
+}
+
+fn collect_svg_defs(ui: &UiNode, doc: &ArchuraDoc, defs: &mut SvgDefs) {
     let b = ui.bounds;
     if !b.is_empty()
         && ui.style.border_radius > 0.5
@@ -88,30 +240,24 @@ fn collect_rounded_image_clips(
         && doc.get_asset(aid).is_some()
     {
         let rx = ui.style.border_radius.clamp(0.0, b.width.min(b.height) * 0.5);
-        out.push((
-            format!("img-clip-{}", escape_xml(&ui.id)),
-            b.x,
-            b.y,
-            b.width,
-            b.height,
-            rx,
-        ));
+        defs.register_clip(b.x, b.y, b.width, b.height, [rx; 4]);
     }
-    if let Some(cb) = ui.raw_attrs.get("clip_bounds") {
-        let nums: Vec<f32> = cb.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-        if nums.len() == 4 && nums[2] > 0.5 && nums[3] > 0.5 {
-            out.push((
-                format!("txt-clip-{}", escape_xml(&ui.id)),
-                nums[0],
-                nums[1],
-                nums[2],
-                nums[3],
-                0.0,
-            ));
-        }
+    if let Some((x, y, w, h, radii)) = parse_node_clip(ui) {
+        defs.register_clip(x, y, w, h, radii);
+    }
+    if let Some(grad) = ui.raw_attrs.get("bg_gradient") {
+        defs.register_gradient(grad);
+    }
+    if let Some(blur_px) = ui
+        .raw_attrs
+        .get("blur_px")
+        .and_then(|s| s.parse::<f32>().ok())
+        && blur_px > 0.1
+    {
+        defs.register_blur(blur_px);
     }
     for c in &ui.children {
-        collect_rounded_image_clips(c, doc, out);
+        collect_svg_defs(c, doc, defs);
     }
 }
 
@@ -120,6 +266,7 @@ fn emit_vector_node(
     doc: &ArchuraDoc,
     is_root: bool,
     stack_rewrites: &HashMap<String, String>,
+    defs: &SvgDefs,
     out: &mut String,
 ) {
     let b = ui.bounds;
@@ -127,6 +274,10 @@ fn emit_vector_node(
     if !is_root && !b.is_empty() {
         let id = escape_xml(&ui.id);
         let role = ui.role.label();
+        let node_clip_id = parse_node_clip(ui).and_then(|(x, y, w, h, r)| defs.lookup_clip(x, y, w, h, r));
+        let node_clip_attr = node_clip_id
+            .map(|cid| format!(r#" clip-path="url(#{cid})""#))
+            .unwrap_or_default();
 
         if ui.states.redacted {
             let _ = writeln!(
@@ -143,7 +294,7 @@ fn emit_vector_node(
             let (vb_attr, fill_attr, inner) = extract_svg_parts(&inlined_xml);
             let _ = writeln!(
                 out,
-                r#"    <svg id="{id}" data-role="Svg" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"{vb_attr}{fill_attr} overflow="visible">{inner}</svg>"#,
+                r#"    <svg id="{id}" data-role="Svg" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"{vb_attr}{fill_attr}{node_clip_attr} overflow="visible">{inner}</svg>"#,
                 b.x, b.y, b.width, b.height
             );
             return;
@@ -159,33 +310,50 @@ fn emit_vector_node(
                 Some("fill") => "none",
                 _ => "xMidYMid meet",
             };
-            let clip_attr = if ui.style.border_radius > 0.5 {
-                format!(r#" clip-path="url(#img-clip-{id})""#)
+            let img_clip_attr = if ui.style.border_radius > 0.5 {
+                let rx = ui.style.border_radius.clamp(0.0, b.width.min(b.height) * 0.5);
+                defs.lookup_clip(b.x, b.y, b.width, b.height, [rx; 4])
+                    .map(|cid| format!(r#" clip-path="url(#{cid})""#))
+                    .unwrap_or_default()
             } else {
-                String::new()
+                node_clip_attr.clone()
             };
             let _ = writeln!(
                 out,
-                r#"    <image id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" preserveAspectRatio="{par}"{clip_attr} href="data:image/png;base64,{b64}"/>"#,
+                r#"    <image id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" preserveAspectRatio="{par}"{img_clip_attr} href="data:image/png;base64,{b64}"/>"#,
                 b.x, b.y, b.width, b.height
             );
             return;
         }
 
-        // 3. Vector box background / border (SVG 1.1 compliant 6-digit hex + fill-opacity/stroke-opacity
-        //    so Inkscape, Illustrator, Figma, and browsers all render translucent pills accurately!)
-        let has_fill = ui.style.bg_color.is_some();
-        let has_stroke = ui.style.border_color.is_some() && ui.style.border_width > 0.0;
-        if has_fill || has_stroke {
-            let (fill, fill_op) = match ui.style.bg_color {
-                Some(c) => svg_color_and_opacity(c, "fill-opacity"),
-                None => ("none".into(), String::new()),
+        // 3. Vector box background / gradient / blur / uniform or per-side borders
+        let grad_id = ui
+            .raw_attrs
+            .get("bg_gradient")
+            .and_then(|g| defs.lookup_gradient(g));
+        let blur_id = ui
+            .raw_attrs
+            .get("blur_px")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|&v| v > 0.1)
+            .and_then(|v| defs.lookup_blur(v));
+        let side_borders = parse_border_sides(ui);
+        let has_fill = ui.style.bg_color.is_some() || grad_id.is_some();
+        let has_uniform_stroke = ui.style.border_color.is_some() && ui.style.border_width > 0.0;
+        if has_fill || has_uniform_stroke || !side_borders.is_empty() {
+            let (fill, fill_op) = if let Some(gid) = grad_id {
+                (format!("url(#{gid})"), String::new())
+            } else {
+                match ui.style.bg_color {
+                    Some(c) => svg_color_and_opacity(c, "fill-opacity"),
+                    None => ("none".into(), String::new()),
+                }
             };
             let (stroke, stroke_op) = match ui.style.border_color {
-                Some(c) if has_stroke => svg_color_and_opacity(c, "stroke-opacity"),
+                Some(c) if has_uniform_stroke => svg_color_and_opacity(c, "stroke-opacity"),
                 _ => ("none".into(), String::new()),
             };
-            let sw = if has_stroke {
+            let sw = if has_uniform_stroke {
                 ui.style.border_width.max(1.0)
             } else {
                 0.0
@@ -201,17 +369,53 @@ fn emit_vector_node(
             } else {
                 ""
             };
-            if let Some(radii) = parse_asymmetric_radii(ui, b.width, b.height) {
-                let d = rounded_rect_path(b.x, b.y, b.width, b.height, radii);
+            let filter_attr = blur_id
+                .map(|fid| format!(r#" filter="url(#{fid})""#))
+                .unwrap_or_default();
+
+            // When a node has BOTH `filter: blur(...)` AND a rounded `clipPath` (e.g. YouTube's
+            // `<yt-light-shape>` pill sheen), wrap the blurred shape in `<g clip-path="...">` so
+            // SVG applies the clip AFTER the Gaussian blur (matching CSS `overflow:hidden` on parent)!
+            let wrap_blur_clip = blur_id.is_some() && !node_clip_attr.is_empty();
+            let shape_clip_attr = if wrap_blur_clip { "" } else { &node_clip_attr };
+
+            if has_fill || has_uniform_stroke {
+                if wrap_blur_clip {
+                    let _ = writeln!(out, "    <g{node_clip_attr}>");
+                }
+                if let Some(radii) = parse_asymmetric_radii(ui, b.width, b.height) {
+                    let d = rounded_rect_path(b.x, b.y, b.width, b.height, radii);
+                    let _ = writeln!(
+                        out,
+                        r#"    <path id="{id}" data-role="{role}" d="{d}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}{filter_attr}{shape_clip_attr}/>"#
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        r#"    <rect id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rx:.1}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}{filter_attr}{shape_clip_attr}/>"#,
+                        b.x, b.y, b.width, b.height
+                    );
+                }
+                if wrap_blur_clip {
+                    let _ = writeln!(out, "    </g>");
+                }
+            }
+
+            // Emit per-side border hairlines ONLY on sides that actually have a visible CSS border
+            // (e.g. YouTube's `Add a comment...` `border-bottom: 1px solid rgba(255,255,255,0.2)`!)
+            for (side, bw, col) in side_borders {
+                let (sc, sop) = svg_color_and_opacity(col, "stroke-opacity");
+                let half = bw * 0.5;
+                let (x1, y1, x2, y2) = match side {
+                    "top" => (b.x, b.y + half, b.right(), b.y + half),
+                    "bottom" => (b.x, b.bottom() - half, b.right(), b.bottom() - half),
+                    "left" => (b.x + half, b.y, b.x + half, b.bottom()),
+                    "right" => (b.right() - half, b.y, b.right() - half, b.bottom()),
+                    _ => continue,
+                };
                 let _ = writeln!(
                     out,
-                    r#"    <path id="{id}" data-role="{role}" d="{d}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}/>"#
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    r#"    <rect id="{id}" data-role="{role}" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="{rx:.1}" fill="{fill}"{fill_op} stroke="{stroke}"{stroke_op} stroke-width="{sw:.1}"{op_attr}{crisp_attr}/>"#,
-                    b.x, b.y, b.width, b.height
+                    r#"    <line id="{id}-b-{side}" x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{sc}"{sop} stroke-width="{bw:.1}"{op_attr}{node_clip_attr}/>"#
                 );
             }
         }
@@ -220,7 +424,7 @@ fn emit_vector_node(
         if ui.children.is_empty()
             && let Some(txt) = ui.display_text()
         {
-            emit_text_element(ui, txt, stack_rewrites, out);
+            emit_text_element(ui, txt, stack_rewrites, Some(defs), out);
         }
     } else if is_root
         && ui.children.is_empty()
@@ -238,7 +442,7 @@ fn emit_vector_node(
     }
 
     for child in &ui.children {
-        emit_vector_node(child, doc, false, stack_rewrites, out);
+        emit_vector_node(child, doc, false, stack_rewrites, defs, out);
     }
 }
 
@@ -262,7 +466,7 @@ fn emit_chrome_text_nodes(
         && !b.is_empty()
         && let Some(txt) = ui.display_text()
     {
-        emit_text_element(ui, txt, stack_rewrites, out);
+        emit_text_element(ui, txt, stack_rewrites, None, out);
     }
     for child in &ui.children {
         emit_chrome_text_nodes(child, stack_rewrites, out);
@@ -273,6 +477,7 @@ fn emit_text_element(
     ui: &UiNode,
     txt: &str,
     stack_rewrites: &HashMap<String, String>,
+    defs: Option<&SvgDefs>,
     out: &mut String,
 ) {
     let b = ui.bounds;
@@ -309,24 +514,32 @@ fn emit_text_element(
         .filter(|s| !s.is_empty() && *s != "100%" && *s != "normal")
         .map(|s| format!(r#" font-stretch="{}""#, escape_xml(s)))
         .unwrap_or_default();
-    let fvs_attr = ui
+    let fvs_attr = if let Some(s) = ui
         .raw_attrs
         .get("font_variation_settings")
         .filter(|s| !s.is_empty() && *s != "normal")
-        .map(|s| {
-            // Normalize to single-quoted axis tags and explicitly preserve `wght` and CSS
-            // `font-optical-sizing: auto` (`opsz = font_size`) so Pango/Inkscape matches
-            // Chromium's exact variable-font width & weight (e.g. YouTube Marquee `wdth 25, wght 600, opsz 20`)!
-            let mut full = s.replace('"', "'");
-            if !full.contains("wght") && fw != 400 {
-                full.push_str(&format!(", 'wght' {fw}"));
-            }
-            if !full.contains("opsz") {
-                full.push_str(&format!(", 'opsz' {fs:.1}"));
-            }
-            format!(r#" style="font-variation-settings:{};""#, escape_xml(&full))
-        })
-        .unwrap_or_default();
+    {
+        // Normalize to single-quoted axis tags and explicitly preserve `wght` and CSS
+        // `font-optical-sizing: auto` (`opsz = font_size`) so Pango/Inkscape matches
+        // Chromium's exact variable-font width & weight (e.g. YouTube Marquee `wdth 25, wght 600, opsz 20`)!
+        let mut full = s.replace('"', "'");
+        if !full.contains("wght") && fw != 400 {
+            full.push_str(&format!(", 'wght' {fw}"));
+        }
+        if !full.contains("opsz") {
+            full.push_str(&format!(", 'opsz' {fs:.1}"));
+        }
+        format!(r#" style="font-variation-settings:{};""#, escape_xml(&full))
+    } else if let Some((min_opsz, max_opsz)) = font_embed::font_opsz_range(fam_effective) {
+        // Inkscape 1.4.x defaults variable fonts with an `opsz` axis (like `Adwaita Sans` / Inter)
+        // to their maximum Display optical size (opsz=32) unless `font-variation-settings` is set!
+        let opsz = fs.clamp(min_opsz, max_opsz);
+        format!(
+            r#" style="font-variation-settings:'wght' {fw}, 'opsz' {opsz:.1};""#
+        )
+    } else {
+        String::new()
+    };
 
     let (anchor, tx) = match ui.style.text_align {
         TextAlign::Center => ("middle", b.x + b.width * 0.5),
@@ -334,11 +547,12 @@ fn emit_text_element(
         TextAlign::Left => ("start", b.x + if matches!(ui.role, Role::Button | Role::Input) { 6.0 } else { 0.0 }),
     };
 
-    let clip_attr = if ui.raw_attrs.contains_key("clip_bounds") {
-        format!(r#" clip-path="url(#txt-clip-{id})""#)
-    } else {
-        String::new()
-    };
+    let clip_attr = defs
+        .and_then(|d| {
+            parse_node_clip(ui).and_then(|(x, y, w, h, r)| d.lookup_clip(x, y, w, h, r))
+        })
+        .map(|cid| format!(r#" clip-path="url(#{cid})""#))
+        .unwrap_or_default();
 
     let lines: Vec<&str> = txt.lines().collect();
     // Use xml:space="preserve" so leading/trailing spaces between adjacent styled runs (e.g. terminals)
@@ -347,11 +561,29 @@ fn emit_text_element(
         let line_box = b.height.min(fs * 1.45);
         let vpad = ((b.height - line_box).max(0.0)) * 0.5;
         let baseline_y = b.y + vpad + (line_box * ascender_ratio).floor();
-        let _ = writeln!(
-            out,
-            r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{}</text>"#,
-            escape_xml(txt)
-        );
+        if let Some(split_idx) = ui
+            .raw_attrs
+            .get("url_domain_end")
+            .and_then(|s| s.parse::<usize>().ok())
+            && split_idx > 0
+            && split_idx < txt.len()
+            && txt.is_char_boundary(split_idx)
+            && let Some(dim_hex) = ui.raw_attrs.get("url_path_color")
+        {
+            let dom_part = escape_xml(&txt[..split_idx]);
+            let path_part = escape_xml(&txt[split_idx..]);
+            let dim = escape_xml(dim_hex);
+            let _ = writeln!(
+                out,
+                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{dom_part}<tspan fill="{dim}">{path_part}</tspan></text>"#
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                r#"    <text id="{id}-text" xml:space="preserve" x="{tx:.1}" y="{baseline_y:.1}" text-anchor="{anchor}" fill="{fg}"{fg_op} font-family="{fam}" font-size="{fs:.1}" font-weight="{fw}"{italic_attr}{deco_attr}{stretch_attr}{fvs_attr}{clip_attr}>{}</text>"#,
+                escape_xml(txt)
+            );
+        }
     } else {
         let line_h = fs * 1.28;
         let start_y = b.y + (fs * ascender_ratio);
@@ -489,6 +721,222 @@ fn fetch_remote_image_uncached(url: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_border_sides(ui: &UiNode) -> Vec<(&'static str, f32, Color)> {
+    let mut out = Vec::new();
+    for side in ["top", "right", "bottom", "left"] {
+        let key = format!("border_side_{side}");
+        if let Some(raw) = ui.raw_attrs.get(&key)
+            && let Some((w_str, col_str)) = raw.split_once('|')
+            && let Ok(w) = w_str.trim().parse::<f32>()
+            && w > 0.1
+        {
+            let rgba: Vec<u8> = col_str
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u8>().ok())
+                .collect();
+            if rgba.len() == 4 && rgba[3] > 2 {
+                out.push((side, w, Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3])));
+            }
+        }
+    }
+    out
+}
+
+/// Converts a CSS `linear-gradient(...)` or `radial-gradient(...)` into an SVG 1.1 `<linearGradient>`
+/// or `<radialGradient>` definition with 6-digit hex `stop-color` + `stop-opacity` (Inkscape-safe!).
+fn css_gradient_to_svg_def(id: &str, css: &str) -> Option<String> {
+    let lower = css.to_ascii_lowercase();
+    let is_radial = if let Some(ri) = lower.find("radial-gradient(") {
+        let li = lower.find("linear-gradient(");
+        li.map(|l| ri < l).unwrap_or(true)
+    } else {
+        false
+    };
+    let needle = if is_radial {
+        "radial-gradient("
+    } else {
+        "linear-gradient("
+    };
+    let start = lower.find(needle)? + needle.len();
+    // Extract balanced paren body
+    let mut depth = 1i32;
+    let mut end = start;
+    for (off, ch) in css[start..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + off;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || end <= start {
+        return None;
+    }
+    let body = &css[start..end];
+    let parts = split_top_level_commas(body);
+    if parts.len() < 2 {
+        return None;
+    }
+
+    let mut angle_deg: f32 = 180.0; // CSS default: top to bottom
+    let mut stop_start_idx = 0usize;
+
+    if !is_radial {
+        let first = parts[0].trim().to_ascii_lowercase();
+        if let Some(deg_s) = first.strip_suffix("deg")
+            && let Ok(d) = deg_s.trim().parse::<f32>()
+        {
+            angle_deg = d;
+            stop_start_idx = 1;
+        } else if let Some(rad_s) = first.strip_suffix("rad")
+            && let Ok(r) = rad_s.trim().parse::<f32>()
+        {
+            angle_deg = r.to_degrees();
+            stop_start_idx = 1;
+        } else if let Some(turn_s) = first.strip_suffix("turn")
+            && let Ok(t) = turn_s.trim().parse::<f32>()
+        {
+            angle_deg = t * 360.0;
+            stop_start_idx = 1;
+        } else if first.starts_with("to ") {
+            angle_deg = match first.as_str() {
+                "to top" => 0.0,
+                "to right" => 90.0,
+                "to bottom" => 180.0,
+                "to left" => 270.0,
+                "to top right" | "to right top" => 45.0,
+                "to bottom right" | "to right bottom" => 135.0,
+                "to bottom left" | "to left bottom" => 225.0,
+                "to top left" | "to left top" => 315.0,
+                _ => 180.0,
+            };
+            stop_start_idx = 1;
+        }
+    } else if !parts[0].contains("rgb") && !parts[0].contains('#') && !parts[0].contains("hsl") {
+        // Skip radial shape/position prefix (e.g. `circle at center`)
+        stop_start_idx = 1;
+    }
+
+    let mut stops: Vec<(Color, Option<f32>)> = Vec::new();
+    for raw_stop in &parts[stop_start_idx..] {
+        if let Some((col, pos)) = parse_gradient_stop(raw_stop.trim()) {
+            stops.push((col, pos));
+        }
+    }
+    if stops.len() < 2 {
+        return None;
+    }
+
+    // Fill in omitted CSS stop offsets evenly across [0%, 100%]
+    let n = stops.len();
+    if stops[0].1.is_none() {
+        stops[0].1 = Some(0.0);
+    }
+    if stops[n - 1].1.is_none() {
+        stops[n - 1].1 = Some(100.0);
+    }
+    let mut i = 0usize;
+    while i < n {
+        if stops[i].1.is_none() {
+            let prev_idx = i - 1;
+            let prev_val = stops[prev_idx].1.unwrap_or(0.0);
+            let mut next_idx = i + 1;
+            while next_idx < n && stops[next_idx].1.is_none() {
+                next_idx += 1;
+            }
+            let next_val = stops[next_idx].1.unwrap_or(100.0);
+            let span = (next_idx - prev_idx) as f32;
+            for (k, item) in stops.iter_mut().enumerate().take(next_idx).skip(i) {
+                item.1 = Some(prev_val + (next_val - prev_val) * ((k - prev_idx) as f32 / span));
+            }
+            i = next_idx;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut xml = String::new();
+    if is_radial {
+        let _ = write!(xml, r#"<radialGradient id="{id}" cx="50%" cy="50%" r="50%">"#);
+    } else {
+        // CSS angle: 0deg = bottom->top (0,1 -> 0,0), 90deg = left->right (0,0.5 -> 1,0.5),
+        // 180deg = top->bottom (0,0 -> 0,1)
+        let rad = angle_deg.to_radians();
+        let dx = rad.sin();
+        let dy = -rad.cos();
+        let x1 = (0.5 - dx * 0.5).clamp(0.0, 1.0) * 100.0;
+        let y1 = (0.5 - dy * 0.5).clamp(0.0, 1.0) * 100.0;
+        let x2 = (0.5 + dx * 0.5).clamp(0.0, 1.0) * 100.0;
+        let y2 = (0.5 + dy * 0.5).clamp(0.0, 1.0) * 100.0;
+        let _ = write!(
+            xml,
+            r#"<linearGradient id="{id}" x1="{x1:.1}%" y1="{y1:.1}%" x2="{x2:.1}%" y2="{y2:.1}%">"#
+        );
+    }
+    for (col, pos) in stops {
+        let pct = pos.unwrap_or(0.0).clamp(0.0, 100.0);
+        let (hex, op) = svg_color_and_opacity(col, "stop-opacity");
+        let _ = write!(
+            xml,
+            r#"<stop offset="{pct:.1}%" stop-color="{hex}"{op}/>"#
+        );
+    }
+    xml.push_str(if is_radial {
+        "</radialGradient>"
+    } else {
+        "</linearGradient>"
+    });
+    Some(xml)
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn parse_gradient_stop(raw: &str) -> Option<(Color, Option<f32>)> {
+    // Handles `rgb(255, 0, 51) 80%`, `rgba(0, 0, 0, 0)`, `#ff0033 50%`, `transparent 100%`
+    let (col_str, rest) = if let Some(p_end) = raw.find(')') {
+        (&raw[..=p_end], raw[p_end + 1..].trim())
+    } else if let Some(sp) = raw.find(char::is_whitespace) {
+        (&raw[..sp], raw[sp..].trim())
+    } else {
+        (raw, "")
+    };
+    let color = if col_str.eq_ignore_ascii_case("transparent") {
+        Color::rgba(0, 0, 0, 0)
+    } else {
+        Color::parse_css(col_str)?
+    };
+    let pos = rest
+        .split_whitespace()
+        .next()
+        .and_then(|tok| tok.strip_suffix('%'))
+        .and_then(|n| n.parse::<f32>().ok());
+    Some((color, pos))
 }
 
 fn parse_asymmetric_radii(ui: &UiNode, w: f32, h: f32) -> Option<[f32; 4]> {

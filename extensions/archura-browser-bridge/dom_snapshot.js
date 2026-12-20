@@ -109,6 +109,8 @@
     "border-collapse", "border-spacing", "table-layout",
     "box-shadow", "text-shadow", "outline", "outline-offset", "transform", "transform-origin",
     "filter", "backdrop-filter", "clip-path", "mix-blend-mode",
+    "mask-image", "mask-size", "mask-position", "mask-repeat", "mask-composite",
+    "-webkit-mask-image", "-webkit-mask-size", "-webkit-mask-position", "-webkit-mask-repeat", "-webkit-mask-composite",
     "text-decoration-line", "text-decoration-color", "text-overflow",
     "vertical-align", "object-fit", "object-position", "fill", "stroke", "stroke-width"
   ];
@@ -135,6 +137,11 @@
     "box-shadow": "none", "text-shadow": "none", "transform": "none",
     "filter": "none", "backdrop-filter": "none", "clip-path": "none",
     "mix-blend-mode": "normal", "text-decoration-line": "none", "text-overflow": "clip",
+    "mask-image": "none", "-webkit-mask-image": "none",
+    "mask-size": "auto", "-webkit-mask-size": "auto",
+    "mask-position": "0% 0%", "-webkit-mask-position": "0% 0%",
+    "mask-repeat": "repeat", "-webkit-mask-repeat": "repeat",
+    "mask-composite": "add", "-webkit-mask-composite": "source-over",
     "vertical-align": "baseline", "object-fit": "fill", "object-position": "50% 50%",
     "flex-direction": "row", "flex-wrap": "nowrap", "justify-content": "normal",
     "align-items": "normal", "align-content": "normal", "row-gap": "normal", "column-gap": "normal",
@@ -257,6 +264,9 @@
   function serializeStyle(cs, parentCs, el) {
     let out = "";
     const hasBgImg = cs.backgroundImage && cs.backgroundImage !== "none";
+    const hasMaskImg =
+      (cs.getPropertyValue("mask-image") && cs.getPropertyValue("mask-image") !== "none") ||
+      (cs.getPropertyValue("-webkit-mask-image") && cs.getPropertyValue("-webkit-mask-image") !== "none");
     const hasTransform = cs.transform && cs.transform !== "none";
     const disp = cs.display || "";
     const parentDisp = parentCs ? (parentCs.display || "") : "";
@@ -272,10 +282,11 @@
       out += p + ":" + v + ";";
     }
 
-    // Emit box properties (skip defaults and irrelevant background/svg/transform subprops)
+    // Emit box properties (skip defaults and irrelevant background/mask/svg/transform subprops)
     for (let i = 0; i < BOX_PROPS.length; i++) {
       const p = BOX_PROPS[i];
       if (!hasBgImg && (p === "background-size" || p === "background-position" || p === "background-repeat" || p === "background-clip")) continue;
+      if (!hasMaskImg && (p.includes("mask-size") || p.includes("mask-position") || p.includes("mask-repeat") || p.includes("mask-composite"))) continue;
       if (!hasTransform && p === "transform-origin") continue;
       if (!isSvg && (p === "fill" || p === "stroke" || p === "stroke-width")) continue;
       let v = cs.getPropertyValue(p);
@@ -329,7 +340,7 @@
     return out;
   }
 
-  function serializePseudo(el, parentCs, which, elRect, clipBox, stackKey) {
+  function serializePseudo(el, parentCs, which, elRect, clipBox, roundedClip, stackKey) {
     const cs = getComputedStyle(el, which);
     const content = cs.content;
     if (!content || content === "none" || content === "normal") return "";
@@ -340,26 +351,23 @@
     } else if (text.startsWith("url(")) {
       return "";
     }
-    const hasBg = !isTransparent(cs.backgroundColor);
-    const bw = Math.max(
-      parseFloat(cs.borderTopWidth) || 0,
-      parseFloat(cs.borderRightWidth) || 0,
-      parseFloat(cs.borderBottomWidth) || 0,
-      parseFloat(cs.borderLeftWidth) || 0
-    );
-    const hasBorder = bw > 0 && (
-      cs.borderTopStyle !== "none" || cs.borderRightStyle !== "none" ||
-      cs.borderBottomStyle !== "none" || cs.borderLeftStyle !== "none"
+    const pStyle = extractBoxStyle(cs);
+    const hasVisualBox = !!(
+      pStyle.bg_color ||
+      pStyle.bg_gradient ||
+      pStyle.border_color ||
+      pStyle.border_sides ||
+      (cs.boxShadow && cs.boxShadow !== "none")
     );
 
     if (!text) {
-      // Empty-content decorative/divider pseudo-element (e.g. YouTube's 1x24px vertical divider `|`
-      // between Like and Dislike!): emit into BOTH vectorNodes AND dom_html!
-      if (!hasBg && !hasBorder) return "";
+      // Empty-content decorative/divider/rim pseudo-element (e.g. YouTube's 1x24px vertical divider `|`
+      // between Like and Dislike, or glassmorphic button rim highlight!): emit into BOTH vectorNodes AND dom_html!
+      if (!hasVisualBox) return "";
       const pw = parseFloat(cs.width) || 0;
       const ph = parseFloat(cs.height) || 0;
       if (pw < 0.4 || ph < 0.4) return "";
-      if (elRect && vectorCount < MAX_VECTOR_NODES) {
+      if (elRect && vectorCount < MAX_VECTOR_NODES && (pStyle.bg_color || pStyle.bg_gradient || pStyle.border_color || pStyle.border_sides)) {
         let px = elRect.left;
         let py = elRect.top;
         if (cs.position === "absolute" || cs.position === "fixed") {
@@ -382,15 +390,17 @@
         const cb = intersectBox(pr, clipBox);
         if (cb.width >= 0.4 && cb.height >= 0.4) {
           vectorCount += 1;
-          vectorNodes.push({
+          const vnode = {
             id: nextId(),
             dom_id: el.__archuraId || null,
             role: "separator",
             tag: "span",
             bounds: { x: cb.left - crop.x + chromePadLeft, y: cb.top - crop.y + chromePadTop, width: cb.width, height: cb.height },
-            style: extractBoxStyle(cs),
+            style: pStyle,
             _sk: [...stackKey, [0, cs.position !== "static" ? 1 : 0, ++paintOrder]],
-          });
+          };
+          attachRoundedClip(vnode, roundedClip);
+          vectorNodes.push(vnode);
         }
       }
       const style = serializeStyle(cs, parentCs, el);
@@ -444,28 +454,57 @@
   }
 
   function extractBoxStyle(cs) {
-    const bw = Math.max(
-      parseFloat(cs.borderTopWidth) || 0,
-      parseFloat(cs.borderRightWidth) || 0,
-      parseFloat(cs.borderBottomWidth) || 0,
-      parseFloat(cs.borderLeftWidth) || 0
-    );
-    const hasBorder = bw > 0 && (
-      cs.borderTopStyle !== "none" || cs.borderRightStyle !== "none" ||
-      cs.borderBottomStyle !== "none" || cs.borderLeftStyle !== "none"
-    );
+    const sides = {};
+    let activeCount = 0;
+    let firstCol = null;
+    let firstW = 0;
+    let allSame = true;
+    for (const side of ["Top", "Right", "Bottom", "Left"]) {
+      const st = cs["border" + side + "Style"];
+      const w = parseFloat(cs["border" + side + "Width"]) || 0;
+      const col = cs["border" + side + "Color"];
+      if (st && st !== "none" && w > 0.1 && !isTransparent(col)) {
+        sides[side.toLowerCase()] = { width: w, color: col };
+        activeCount += 1;
+        if (firstCol === null) {
+          firstCol = col;
+          firstW = w;
+        } else if (col !== firstCol || Math.abs(w - firstW) > 0.15) {
+          allSame = false;
+        }
+      }
+    }
+    const uniformBorder = activeCount === 4 && allSame;
     const tl = parseFloat(cs.borderTopLeftRadius) || 0;
     const tr = parseFloat(cs.borderTopRightRadius) || 0;
     const br = parseFloat(cs.borderBottomRightRadius) || 0;
     const bl = parseFloat(cs.borderBottomLeftRadius) || 0;
     const radiiDiff = Math.abs(tl - tr) > 0.2 || Math.abs(tl - br) > 0.2 || Math.abs(tl - bl) > 0.2;
+    const bgImg = cs.backgroundImage || "";
+    const bgGradient = (bgImg.includes("linear-gradient(") || bgImg.includes("radial-gradient(")) ? bgImg : null;
+    const blurMatch = (cs.filter || "").match(/blur\(([0-9.]+)px\)/i);
+    const blurPx = blurMatch ? (parseFloat(blurMatch[1]) || 0) : 0;
     return Object.assign(extractTextStyle(cs), {
       bg_color: !isTransparent(cs.backgroundColor) ? cs.backgroundColor : null,
-      border_color: hasBorder && !isTransparent(cs.borderTopColor) ? cs.borderTopColor : null,
-      border_width: hasBorder ? bw : 0,
+      bg_gradient: bgGradient,
+      blur_px: blurPx > 0.1 ? blurPx : 0,
+      border_color: uniformBorder ? firstCol : null,
+      border_width: uniformBorder ? firstW : 0,
+      border_sides: (!uniformBorder && activeCount > 0) ? sides : null,
       border_radius: tl,
       border_radii: radiiDiff ? [tl, tr, br, bl] : null,
     });
+  }
+
+  function attachRoundedClip(vnode, roundedClip) {
+    if (!roundedClip) return;
+    vnode.clip_bounds = {
+      x: roundedClip.left - crop.x + chromePadLeft,
+      y: roundedClip.top - crop.y + chromePadTop,
+      width: Math.max(0.5, roundedClip.right - roundedClip.left),
+      height: Math.max(0.5, roundedClip.bottom - roundedClip.top),
+    };
+    vnode.clip_radii = roundedClip.radii;
   }
 
   function resolveSvgCloneColors(svgEl, clone, cs) {
@@ -552,16 +591,21 @@
   }
 
   // Splits a wrapped Text node into exact per-line visual runs clipped to active overflow ancestors!
-  function emitPerLineTextNodes(textNode, parentEl, cs, clipBox, stackKey) {
+  function emitPerLineTextNodes(textNode, parentEl, cs, clipBox, roundedClip, stackKey) {
     const raw = textNode.nodeValue || "";
-    if (!raw.trim()) return;
+    const firstNonWs = raw.search(/\S/);
+    const lastNonWs = raw.search(/\S\s*$/);
+    if (firstNonWs < 0 || lastNonWs < 0) return;
     const style = extractTextStyle(cs);
     const domId = parentEl.__archuraId || null;
     const tag = parentEl.tagName.toLowerCase();
     const tt = cs.textTransform || "none";
 
+    // Measure ONLY the trimmed character range [firstNonWs, lastNonWs+1] so leading spaces in
+    // adjacent inline spans (e.g. `<span>462</span><span> Comments</span>`) keep their exact gap!
     const fullRange = document.createRange();
-    fullRange.selectNodeContents(textNode);
+    fullRange.setStart(textNode, firstNonWs);
+    fullRange.setEnd(textNode, lastNonWs + 1);
     const rects = fullRange.getClientRects();
     if (rects.length === 0) return;
 
@@ -569,7 +613,7 @@
       const r = rects[0];
       if (isVisibleInClip(r, clipBox)) {
         vectorCount += 1;
-        vectorNodes.push({
+        const vnode = {
           id: nextId(),
           dom_id: domId,
           role: "text",
@@ -578,7 +622,9 @@
           bounds: { x: r.left - crop.x + chromePadLeft, y: r.top - crop.y + chromePadTop, width: r.width, height: r.height },
           style,
           _sk: stackKey,
-        });
+        };
+        attachRoundedClip(vnode, roundedClip);
+        vectorNodes.push(vnode);
       }
       return;
     }
@@ -612,7 +658,7 @@
     for (const ln of lines) {
       if (vectorCount >= MAX_VECTOR_NODES) break;
       vectorCount += 1;
-      vectorNodes.push({
+      const vnode = {
         id: nextId(),
         dom_id: domId,
         role: "text",
@@ -626,7 +672,9 @@
         },
         style,
         _sk: stackKey,
-      });
+      };
+      attachRoundedClip(vnode, roundedClip);
+      vectorNodes.push(vnode);
     }
   }
 
@@ -644,7 +692,7 @@
     return a.length - b.length; // parent paints before its descendants
   }
 
-  function walkHtmlAndVector(node, parentCs, inheritedHidden, inFixedHoist, clipBox, ctxKey, inheritedPosLayer) {
+  function walkHtmlAndVector(node, parentCs, inheritedHidden, inFixedHoist, clipBox, roundedClip, ctxKey, inheritedPosLayer) {
     if (htmlNodeCount >= MAX_HTML_NODES) return "";
 
     if (node.nodeType === Node.TEXT_NODE) {
@@ -655,12 +703,15 @@
           const parentEl = node.parentElement;
           const cs = getComputedStyle(parentEl);
           const pr = parentEl.getBoundingClientRect();
-          if (!isVisuallyHiddenSrOnly(cs, pr)) {
+          // Skip zero-width/zero-height non-inline spacers (e.g. YouTube's `display:inline-block; width:0px;`
+          // `…` element hidden beneath the description's `more` mask fade!)
+          const zeroSizedBox = cs.display !== "inline" && (pr.width < 0.5 || pr.height < 0.5);
+          if (!zeroSizedBox && !isVisuallyHiddenSrOnly(cs, pr)) {
             const textOrder = ++paintOrder;
             const textKey = inheritedPosLayer
               ? [...inheritedPosLayer, [0, 0, textOrder]]
               : [...ctxKey, [0, 0, textOrder]];
-            emitPerLineTextNodes(node, parentEl, cs, clipBox, textKey);
+            emitPerLineTextNodes(node, parentEl, cs, clipBox, roundedClip, textKey);
           }
         } catch (_) {}
       }
@@ -682,6 +733,22 @@
       cs.overflowY === "hidden" || cs.overflowY === "clip" || cs.overflowY === "scroll" || cs.overflowY === "auto"
     );
     const nextClipBox = clipsChildren ? intersectBox(clipBox, rect) : clipBox;
+    let nextRoundedClip = roundedClip;
+    if (clipsChildren) {
+      const rtl = parseFloat(cs.borderTopLeftRadius) || 0;
+      const rtr = parseFloat(cs.borderTopRightRadius) || 0;
+      const rbr = parseFloat(cs.borderBottomRightRadius) || 0;
+      const rbl = parseFloat(cs.borderBottomLeftRadius) || 0;
+      if (rtl > 0.5 || rtr > 0.5 || rbr > 0.5 || rbl > 0.5) {
+        nextRoundedClip = {
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+          radii: [rtl, rtr, rbr, rbl],
+        };
+      }
+    }
 
     const inCrop = isVisibleInClip(rect, clipBox);
     if (!inCrop && (clipsChildren || cs.position === "fixed")) {
@@ -692,7 +759,7 @@
 
     // Hoist visible position:fixed / sticky elements into top-level fixed layer so scroll offset NEVER breaks them!
     if (!inFixedHoist && tag !== "BODY" && (cs.position === "fixed" || cs.position === "sticky") && inCrop && !isHidden) {
-      const fixedHtml = walkHtmlAndVector(el, parentCs, false, true, rootClipBox, ctxKey, inheritedPosLayer);
+      const fixedHtml = walkHtmlAndVector(el, parentCs, false, true, rootClipBox, null, ctxKey, inheritedPosLayer);
       if (fixedHtml) {
         fixedLayerChunks.push(
           '<div style="position:absolute;left:' + (rect.left - crop.x).toFixed(1) +
@@ -812,16 +879,15 @@
           style: boxStyle,
           _sk: myKey,
         });
-      } else if (boxStyle.bg_color || boxStyle.border_color) {
-        // Skip purely decorative empty CSS-blur sheen overlays (e.g. YouTube's filter:blur(10px) top-half
-        // button sheen) which render as hard-edged artifacts in SVG viewers without CSS filter support!
-        const isEmptyBlurDecor = (cs.filter || "").includes("blur(") && !(el.textContent || "").trim();
-        // Clamp box rect to active overflow:hidden ancestor clipBox (prevents off-state animated pills
-        // from poking outside their parent container!)
-        const cb = intersectBox(rect, clipBox);
-        if (!isEmptyBlurDecor && cb.width > 0.5 && cb.height > 0.5) {
+      } else if (boxStyle.bg_color || boxStyle.bg_gradient || boxStyle.border_color || boxStyle.border_sides) {
+        // For CSS `filter: blur(Npx)` sheen layers inside a rounded `overflow:hidden` pill (like YouTube's
+        // `<yt-light-shape>` top-half button highlight), keep their FULL unclipped rect so SVG's
+        // `<feGaussianBlur>` blurs across the exact geometry and clips cleanly to `roundedClip`!
+        const isBlurredBox = boxStyle.blur_px > 0.1;
+        const cb = isBlurredBox ? rect : intersectBox(rect, clipBox);
+        if (cb.width > 0.5 && cb.height > 0.5 && (!isBlurredBox || roundedClip)) {
           vectorCount += 1;
-          vectorNodes.push({
+          const vnode = {
             id: archId,
             dom_id: archId,
             role: mapRole(el, cs),
@@ -830,7 +896,9 @@
             bounds: { x: cb.left - crop.x + chromePadLeft, y: cb.top - crop.y + chromePadTop, width: cb.width, height: cb.height },
             style: boxStyle,
             _sk: myKey,
-          });
+          };
+          attachRoundedClip(vnode, roundedClip);
+          vectorNodes.push(vnode);
         }
       }
     }
@@ -885,12 +953,12 @@
       let slotInner = "";
       const list = assigned.length > 0 ? assigned : Array.from(el.childNodes);
       for (const ch of list) {
-        slotInner += walkHtmlAndVector(ch, parentCs, isHidden, false, nextClipBox, nextCtxKey, nextInheritedPos);
+        slotInner += walkHtmlAndVector(ch, parentCs, isHidden, false, nextClipBox, nextRoundedClip, nextCtxKey, nextInheritedPos);
       }
       return slotInner;
     }
 
-    let inner = serializePseudo(el, cs, "::before", !isHidden && inCrop ? rect : null, nextClipBox, myKey);
+    let inner = serializePseudo(el, cs, "::before", !isHidden && inCrop ? rect : null, nextClipBox, nextRoundedClip, myKey);
     if (tag === "TEXTAREA") {
       inner += escapeHtml(el.value || "");
     } else if (el.shadowRoot) {
@@ -904,20 +972,20 @@
         }
       } catch (_) {}
       for (const ch of el.shadowRoot.childNodes) {
-        inner += walkHtmlAndVector(ch, cs, isHidden, false, nextClipBox, nextCtxKey, nextInheritedPos);
+        inner += walkHtmlAndVector(ch, cs, isHidden, false, nextClipBox, nextRoundedClip, nextCtxKey, nextInheritedPos);
       }
     } else if (tag === "IFRAME") {
       try {
         if (el.contentDocument && el.contentDocument.body) {
-          inner += walkHtmlAndVector(el.contentDocument.body, cs, isHidden, false, nextClipBox, nextCtxKey, nextInheritedPos);
+          inner += walkHtmlAndVector(el.contentDocument.body, cs, isHidden, false, nextClipBox, nextRoundedClip, nextCtxKey, nextInheritedPos);
         }
       } catch (_) {}
     } else {
       for (const ch of el.childNodes) {
-        inner += walkHtmlAndVector(ch, cs, isHidden, false, nextClipBox, nextCtxKey, nextInheritedPos);
+        inner += walkHtmlAndVector(ch, cs, isHidden, false, nextClipBox, nextRoundedClip, nextCtxKey, nextInheritedPos);
       }
     }
-    inner += serializePseudo(el, cs, "::after", !isHidden && inCrop ? rect : null, nextClipBox, myKey);
+    inner += serializePseudo(el, cs, "::after", !isHidden && inCrop ? rect : null, nextClipBox, nextRoundedClip, myKey);
 
     return "<" + lowerTag + attrs + ">" + inner + "</" + lowerTag + ">";
   }
@@ -930,7 +998,7 @@
     }
   } catch (_) {}
 
-  const bodyHtml = document.body ? walkHtmlAndVector(document.body, null, false, false, rootClipBox, [], null) : "";
+  const bodyHtml = document.body ? walkHtmlAndVector(document.body, null, false, false, rootClipBox, null, [], null) : "";
   // Sort vectorNodes by exact CSS 2.1 Appendix E stacking order so fixed/sticky headers & overlays
   // always paint on top of lower z-index scrolled content!
   vectorNodes.sort((a, b) => compareStackKeys(a._sk || [[0, 0, 0]], b._sk || [[0, 0, 0]]));
@@ -1044,6 +1112,8 @@
       height: totalHeight,
       chrome_pad_left: chromePadLeft,
       chrome_pad_top: chromePadTop,
+      content_width: crop.width,
+      content_height: crop.height,
       inner_width: vw,
       inner_height: vh,
       outer_width: window.outerWidth || vw,

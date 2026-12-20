@@ -361,12 +361,36 @@ mod tests {
         assert!(!svg.contains("#ffffff1a"), "SVG 1.1 must never emit 8-digit hex colors");
         assert!(svg.contains("font-variation-settings:&#39;wdth&#39; 25, &#39;wght&#39; 600, &#39;opsz&#39; 14.0;"));
         assert!(svg.contains(r#"clipPath id="archura-viewport""#));
-        assert!(svg.contains(r#"clipPath id="img-clip-avatar""#));
+        assert!(svg.contains(r#"clipPath id="clip-1""#));
         assert!(svg.contains(r#"rx="20.0" ry="20.0""#));
         assert!(svg.contains(r#"preserveAspectRatio="xMidYMid slice""#));
-        assert!(svg.contains(r#"clip-path="url(#img-clip-avatar)""#));
+        assert!(svg.contains(r#"clip-path="url(#clip-1)""#));
         assert!(svg.contains(r#"xml:space="preserve""#));
         assert!(svg.contains(">hello </text>"));
+
+        // Verify CSS linear-gradient, per-side border, and Gaussian blur filter SVG export
+        let mut grad_box = UiNode::new("prog", Role::Panel, Rect::new(10.0, 200.0, 120.0, 4.0));
+        grad_box.raw_attrs.insert(
+            "bg_gradient".into(),
+            "linear-gradient(90deg, rgb(255, 0, 51) 80%, rgb(255, 39, 145))".into(),
+        );
+        grad_box.raw_attrs.insert("clip_bounds".into(), "10.0,100.0,200.0,104.0".into());
+        grad_box.raw_attrs.insert("clip_radii".into(), "12.0,12.0,12.0,12.0".into());
+        let mut comment_line = UiNode::new("cmt", Role::Panel, Rect::new(10.0, 220.0, 300.0, 25.0));
+        comment_line.raw_attrs.insert("border_side_bottom".into(), "1.0|255,255,255,51".into());
+        let mut sheen = UiNode::new("sheen", Role::Panel, Rect::new(10.0, 80.0, 100.0, 40.0));
+        sheen.style.bg_color = Some(Color::rgba(255, 255, 255, 13));
+        sheen.raw_attrs.insert("blur_px".into(), "10.0".into());
+        sheen.raw_attrs.insert("clip_bounds".into(), "10.0,100.0,100.0,40.0".into());
+        sheen.raw_attrs.insert("clip_radii".into(), "20.0,20.0,20.0,20.0".into());
+        doc.root.children.extend([grad_box, comment_line, sheen]);
+        let svg2 = svg::render_svg(&doc);
+        assert!(svg2.contains("<linearGradient id=\"grad-1\""), "expected SVG linearGradient");
+        assert!(svg2.contains(r##"stop-color="#ff0033""##));
+        assert!(svg2.contains(r#"fill="url(#grad-1)""#));
+        assert!(svg2.contains(r#"<line id="cmt-b-bottom""#), "expected per-side bottom border <line>");
+        assert!(!svg2.contains(r#"<rect id="cmt""#), "per-side border must not emit 4-sided rect");
+        assert!(svg2.contains(r#"<feGaussianBlur stdDeviation="10.0"/>"#));
 
         // On Linux with fontconfig, generic sans-serif resolves & embeds a real font binary in BOTH SVG and HTML
         #[cfg(target_os = "linux")]

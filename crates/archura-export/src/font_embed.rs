@@ -11,6 +11,7 @@ struct CachedFontFile {
     format: &'static str,
     b64: String,
     ascender_ratio: Option<f32>,
+    opsz_range: Option<(f32, f32)>,
 }
 
 fn font_file_cache() -> &'static Mutex<HashMap<String, Option<CachedFontFile>>> {
@@ -247,6 +248,22 @@ pub fn extract_remote_font_urls(css: &str) -> BTreeSet<String> {
 /// Measures the exact OpenType baseline ratio `ascender / (ascender - descender)` for `family`
 /// via `ttf-parser` on the resolved font binary (cached per family), falling back to the generic
 /// fontconfig match when none of the named families exist locally.
+/// Returns the `(min, max)` optical-size (`opsz`) variation axis range if `family` resolves to a
+/// variable font with an `opsz` axis (e.g. `Adwaita Sans` = `(14.0, 32.0)`). Used by `svg.rs` to
+/// work around Inkscape 1.4.x defaulting variable fonts to their maximum display `opsz`!
+pub fn font_opsz_range(family: &str) -> Option<(f32, f32)> {
+    for part in family.split(',') {
+        let fam = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if fam.is_empty() || is_generic_css_family(&fam.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(cached) = resolve_and_load_local_font(fam, 400, false) {
+            return cached.opsz_range;
+        }
+    }
+    None
+}
+
 pub fn measure_ascender_ratio(family: &str) -> Option<f32> {
     for part in family.split(',') {
         let fam = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
@@ -569,16 +586,25 @@ fn load_font_file_from_path(path: &PathBuf) -> Option<CachedFontFile> {
         _ => return None,
     };
 
-    let ascender_ratio = ttf_parser::Face::parse(&bytes, 0).ok().and_then(|face| {
-        let asc = face.ascender() as f32;
-        let desc = face.descender() as f32;
-        let span = asc - desc;
-        if span > 1.0 {
-            Some((asc / span).clamp(0.55, 0.92))
-        } else {
-            None
+    let (ascender_ratio, opsz_range) = match ttf_parser::Face::parse(&bytes, 0) {
+        Ok(face) => {
+            let asc = face.ascender() as f32;
+            let desc = face.descender() as f32;
+            let span = asc - desc;
+            let ratio = if span > 1.0 {
+                Some((asc / span).clamp(0.55, 0.92))
+            } else {
+                None
+            };
+            let opsz = face
+                .variation_axes()
+                .into_iter()
+                .find(|ax| ax.tag == ttf_parser::Tag::from_bytes(b"opsz"))
+                .map(|ax| (ax.min_value, ax.max_value));
+            (ratio, opsz)
         }
-    });
+        Err(_) => (None, None),
+    };
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Some(CachedFontFile {
@@ -586,6 +612,7 @@ fn load_font_file_from_path(path: &PathBuf) -> Option<CachedFontFile> {
         format,
         b64,
         ascender_ratio,
+        opsz_range,
     })
 }
 
