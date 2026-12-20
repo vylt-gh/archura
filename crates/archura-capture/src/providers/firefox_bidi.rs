@@ -56,48 +56,90 @@ pub fn discover_firefox_bidi_ports() -> Vec<u16> {
     ports
 }
 
-fn eval_via_bidi(port: u16, crop: Option<Rect>) -> Result<WebSnapshotPayload> {
+fn eval_via_bidi(port: u16, window_title: &str, crop: Option<Rect>) -> Result<WebSnapshotPayload> {
     let url = format!("ws://127.0.0.1:{port}/session");
     let (mut ws, _) = tungstenite::connect(&url)
         .with_context(|| format!("failed to connect to Firefox BiDi at {url}"))?;
+    let mut seq = 1u64;
 
     // 1. session.new
     ws.send(Message::Text(
-        serde_json::json!({ "id": 1, "method": "session.new", "params": { "capabilities": {} } })
+        serde_json::json!({ "id": seq, "method": "session.new", "params": { "capabilities": {} } })
             .to_string()
             .into(),
     ))?;
-    let _ = read_bidi_reply(&mut ws, 1)?;
+    let _ = read_bidi_reply(&mut ws, seq)?;
+    seq += 1;
 
     // 2. browsingContext.getTree
     ws.send(Message::Text(
-        serde_json::json!({ "id": 2, "method": "browsingContext.getTree", "params": {} })
+        serde_json::json!({ "id": seq, "method": "browsingContext.getTree", "params": {} })
             .to_string()
             .into(),
     ))?;
-    let tree = read_bidi_reply(&mut ws, 2)?;
-    let context_id = tree
-        .pointer("/result/contexts/0/context")
-        .and_then(|v| v.as_str())
-        .context("Firefox BiDi returned no browsing contexts")?
-        .to_string();
+    let tree = read_bidi_reply(&mut ws, seq)?;
+    seq += 1;
+    let contexts: Vec<String> = tree
+        .pointer("/result/contexts")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.get("context").and_then(|v| v.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if contexts.is_empty() {
+        bail!("Firefox BiDi returned no browsing contexts");
+    }
+
+    // Match the target window's tab title when multiple contexts are open
+    let needle = window_title.to_lowercase();
+    let mut chosen_context = contexts[0].clone();
+    if contexts.len() > 1 && !needle.is_empty() {
+        for ctx in &contexts {
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "id": seq,
+                    "method": "script.evaluate",
+                    "params": {
+                        "expression": "document.title || ''",
+                        "target": { "context": ctx },
+                        "awaitPromise": false
+                    }
+                })
+                .to_string()
+                .into(),
+            ))?;
+            if let Ok(rep) = read_bidi_reply(&mut ws, seq)
+                && let Some(t) = rep.pointer("/result/result/value").and_then(|v| v.as_str())
+            {
+                let tl = t.to_lowercase();
+                if !tl.is_empty() && (needle.contains(&tl) || tl.contains(&needle)) {
+                    chosen_context = ctx.clone();
+                    seq += 1;
+                    break;
+                }
+            }
+            seq += 1;
+        }
+    }
 
     // 3. script.evaluate
     let expr = build_eval_expression(crop);
     ws.send(Message::Text(
         serde_json::json!({
-            "id": 3,
+            "id": seq,
             "method": "script.evaluate",
             "params": {
                 "expression": expr,
-                "target": { "context": context_id },
+                "target": { "context": chosen_context },
                 "awaitPromise": true
             }
         })
         .to_string()
         .into(),
     ))?;
-    let eval_reply = read_bidi_reply(&mut ws, 3)?;
+    let eval_reply = read_bidi_reply(&mut ws, seq)?;
     let _ = ws.close(None);
 
     let json_str = eval_reply
@@ -113,7 +155,7 @@ fn read_bidi_reply(
     ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
     expected_id: u64,
 ) -> Result<serde_json::Value> {
-    for _ in 0..32 {
+    for _ in 0..512 {
         let msg = ws.read()?;
         if let Message::Text(txt) = msg
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
@@ -143,12 +185,15 @@ impl DomProvider for FirefoxBidiProvider {
 
     fn capture(
         &self,
-        _target: &WindowTarget,
+        target: &WindowTarget,
         crop_in_window: Option<Rect>,
     ) -> Result<Option<DomCaptureResult>> {
         let ports = discover_firefox_bidi_ports();
         for port in ports {
-            if let Ok(snap) = eval_via_bidi(port, crop_in_window) {
+            if let Ok(snap) = eval_via_bidi(port, &target.title, crop_in_window) {
+                if snap.outside_viewport {
+                    return Ok(None);
+                }
                 let url = if snap.url.is_empty() {
                     None
                 } else {

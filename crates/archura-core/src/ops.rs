@@ -150,12 +150,41 @@ fn find_matching_close(html: &str, start: usize, tag_name: &str) -> Option<usize
         let next_close = lower[pos..].find(&close_pat).map(|p| pos + p);
         match (next_open, next_close) {
             (Some(o), Some(c)) if o < c => {
-                // Verify tag boundary after `<tag`
+                // Verify tag boundary after `<tag` and ignore self-closing `<tag .../>` tags!
                 let after = lower.as_bytes().get(o + open_pat.len()).copied();
                 if matches!(after, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
-                    depth += 1;
+                    let mut self_closing = false;
+                    let mut in_quote: Option<u8> = None;
+                    let bytes = lower.as_bytes();
+                    let mut idx = o + open_pat.len();
+                    while idx < bytes.len() {
+                        let b = bytes[idx];
+                        if let Some(q) = in_quote {
+                            if b == q {
+                                in_quote = None;
+                            }
+                        } else if b == b'"' || b == b'\'' {
+                            in_quote = Some(b);
+                        } else if b == b'>' {
+                            let mut prev = idx;
+                            while prev > o && bytes[prev - 1].is_ascii_whitespace() {
+                                prev -= 1;
+                            }
+                            if prev > o && bytes[prev - 1] == b'/' {
+                                self_closing = true;
+                            }
+                            idx += 1;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    if !self_closing {
+                        depth += 1;
+                    }
+                    pos = idx;
+                } else {
+                    pos = o + open_pat.len();
                 }
-                pos = o + open_pat.len();
             }
             (_, Some(c)) => {
                 depth -= 1;
@@ -253,8 +282,28 @@ fn crop_node_rec(node: &mut UiNode, rect: Rect) {
         crop_node_rec(&mut child, rect);
         let intersects = !child.bounds.is_empty() && child.bounds.intersects(rect);
         if intersects || !child.children.is_empty() {
+            let is_leaf_content = child.children.is_empty()
+                && (child.display_text().is_some()
+                    || child.is_pixel_backed()
+                    || child.inline_svg.is_some());
             if let Some(inter) = child.bounds.intersection(rect) {
-                child.bounds = inter.translate(-rect.x, -rect.y);
+                let fully_inside = (inter.width - child.bounds.width).abs() < 0.2
+                    && (inter.height - child.bounds.height).abs() < 0.2;
+                if is_leaf_content && !fully_inside {
+                    // Keep full translated bounds so cropped images aren't squashed and
+                    // centered/right-aligned text doesn't shift; clip cleanly via `clip_bounds`.
+                    let clip_local = inter.translate(-rect.x, -rect.y);
+                    child.bounds = child.bounds.translate(-rect.x, -rect.y);
+                    child.raw_attrs.insert(
+                        "clip_bounds".into(),
+                        format!(
+                            "{:.1},{:.1},{:.1},{:.1}",
+                            clip_local.x, clip_local.y, clip_local.width, clip_local.height
+                        ),
+                    );
+                } else {
+                    child.bounds = inter.translate(-rect.x, -rect.y);
+                }
             } else {
                 child.bounds = child.bounds.translate(-rect.x, -rect.y);
             }
@@ -330,5 +379,24 @@ mod tests {
         assert!(!redacted.contains("sk-12345"));
         assert!(!redacted.contains("Secret API Key"));
         assert!(redacted.contains("Safe"));
+
+        // Self-closing same-tag inside redacted container must not break nesting depth
+        let nested = r#"<div data-archura-id="n-1"><div class="x"/>Secret Token 42</div><p>Keep</p>"#;
+        let red2 = apply_redactions_to_html(nested, &["n-1".into()]);
+        assert!(!red2.contains("Secret Token 42"));
+        assert!(red2.contains("Keep"));
+    }
+
+    #[test]
+    fn partial_crop_preserves_leaf_bounds_and_sets_clip() {
+        let mut doc = sample_doc();
+        // n-1 is at x=100..300, y=100..130; crop intersects only x=150..250
+        doc.crop_tree_to_rect(Rect::new(150.0, 90.0, 100.0, 60.0));
+        let n1 = &doc.root.children[0];
+        assert_eq!(n1.bounds, Rect::new(-50.0, 10.0, 200.0, 30.0));
+        assert_eq!(
+            n1.raw_attrs.get("clip_bounds").map(String::as_str),
+            Some("0.0,10.0,100.0,30.0")
+        );
     }
 }

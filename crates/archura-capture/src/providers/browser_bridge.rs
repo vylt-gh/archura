@@ -167,17 +167,27 @@ impl DomProvider for BrowserBridgeProvider {
         }
 
         let cls = target.app_class.to_lowercase();
-        // Prefer bridge whose parent browser matches this window's PID or class name
+        let normalize_browser = |s: &str| {
+            let l = s.to_lowercase();
+            l.trim_end_matches("-bin")
+                .trim_end_matches("-browser")
+                .to_string()
+        };
+        let cls_norm = normalize_browser(&cls);
+        // Match bridge whose parent browser matches this window's PID or browser family name.
+        // Never blindly fall back to `bridges.first()` so another browser (e.g. Firefox or Brave
+        // without the extension) can fall through cleanly to BiDi/CDP!
         let chosen = bridges
             .iter()
             .find(|b| target.pid.is_some() && target.pid == Some(b.ppid))
             .or_else(|| {
                 bridges.iter().find(|b| {
-                    let bn = b.browser.to_lowercase();
-                    !bn.is_empty() && (cls.contains(&bn) || bn.contains(&cls))
+                    let bn = normalize_browser(&b.browser);
+                    !bn.is_empty()
+                        && bn != "browser"
+                        && (cls_norm.contains(&bn) || bn.contains(&cls_norm))
                 })
-            })
-            .or_else(|| bridges.first());
+            });
 
         let Some(bridge) = chosen else {
             return Ok(None);

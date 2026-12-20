@@ -205,6 +205,7 @@ fn handle_ipc_client(
         let (mut g, _) = waiter.cvar.wait_timeout(guard, deadline).unwrap();
         g.take().unwrap_or_else(|| {
             state.pending.lock().unwrap().remove(&req_id);
+            state.chunks.lock().unwrap().remove(&req_id);
             r#"{"ok":false,"error":"timed out waiting for browser extension"}"#.to_string()
         })
     };

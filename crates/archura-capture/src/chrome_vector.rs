@@ -104,9 +104,10 @@ pub fn detect_viewport_frame(
     })
 }
 
-/// Vectorizes monochrome AT-SPI2 toolbar/chrome UI icons (Back, Forward, Reload, Collapse tabs,
-/// Tune, Install, Bookmark Star, Extensions, Media, 3-dot Menu, Min/Restore/Close, `+` in New Tab)
-/// via `potrace`, plus 1px hairline border boxes (e.g. pinned tabs frame) and rounded URL bar pill!
+/// Emits exact mathematical Chromium 2023 Material Refresh SVG vector icons for monochrome
+/// AT-SPI2 toolbar/chrome UI icons (Back, Forward, Reload, Collapse tabs, Tune, Install, Bookmark
+/// Star, Extensions, Media, 3-dot Menu, Min/Restore/Close, `+` in New Tab), plus 1px hairline
+/// border boxes (e.g. pinned tabs frame) and rounded URL bar pill!
 ///
 /// Erases vectorized shapes cleanly from `chrome_img` in-place so zero raster ghosting remains,
 /// while leaving multi-color icons (extension badges, tab favicons) untouched as lossless 1:1 pixels!

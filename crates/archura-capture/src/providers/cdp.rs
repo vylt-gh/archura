@@ -194,7 +194,7 @@ fn cdp_call(
         "params": params,
     });
     socket.send(Message::Text(cmd.to_string().into()))?;
-    for _ in 0..128 {
+    for _ in 0..2048 {
         let msg = socket.read()?;
         if let Message::Text(txt) = msg
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
@@ -446,7 +446,19 @@ fn apply_cdp_platform_fonts(
     if let Some(ref cur) = node.style.font_family
         && let Some(real_fam) = platform_fonts.get(cur)
     {
-        node.style.font_family = Some(real_fam.clone());
+        // Prefix the Blink-shaped platform font while keeping original fallback families intact
+        // so emoji/CJK/symbol glyphs still resolve cleanly!
+        let first_low = cur
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '\'' || c == '"')
+            .to_ascii_lowercase();
+        if first_low != real_fam.to_ascii_lowercase() {
+            let escaped = real_fam.replace('\'', "");
+            node.style.font_family = Some(format!("'{escaped}', {cur}"));
+        }
         node.style.provenance = StyleProvenance::CdpPlatformFont;
     }
     for c in &mut node.children {
@@ -556,7 +568,26 @@ mod tests {
             },
         );
         apply_cdp_platform_fonts(&mut res.root, &platform_fonts);
-        assert_eq!(res.root.children[0].style.font_family.as_deref(), Some("Lufga"));
+        assert_eq!(
+            res.root.children[0].style.font_family.as_deref(),
+            Some("Lufga, -apple-system, sans-serif")
+        );
         assert_eq!(res.root.children[0].style.provenance, StyleProvenance::CdpPlatformFont);
+
+        // When Blink resolved a fallback family not first in stack, prefix it while preserving fallbacks
+        let mut fallback_node = archura_core::UiNode::new(
+            "fb",
+            archura_core::Role::Text,
+            Rect::new(0.0, 0.0, 50.0, 16.0),
+        );
+        fallback_node.style.font_family = Some("-apple-system, sans-serif".into());
+        let mut pf2 = HashMap::new();
+        pf2.insert("-apple-system, sans-serif".into(), "Noto Sans".into());
+        apply_cdp_platform_fonts(&mut fallback_node, &pf2);
+        assert_eq!(
+            fallback_node.style.font_family.as_deref(),
+            Some("'Noto Sans', -apple-system, sans-serif")
+        );
+        assert_eq!(fallback_node.style.provenance, StyleProvenance::CdpPlatformFont);
     }
 }

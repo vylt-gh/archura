@@ -168,14 +168,19 @@ fn capture_region(
     };
     let target = compositor::window_at_region(region);
 
-    let crop_in_window = target.as_ref().map(|win| {
+    let crop_in_window = target.as_ref().and_then(|win| {
         let wr = win.effective_rect();
-        Rect::new(
-            (region.x - wr.x).max(0.0),
-            (region.y - wr.y).max(0.0),
-            region.width.min(wr.width.max(1.0)),
-            region.height.min(wr.height.max(1.0)),
-        )
+        let x1 = (region.x - wr.x).max(0.0);
+        let y1 = (region.y - wr.y).max(0.0);
+        let x2 = (region.right() - wr.x).min(wr.width.max(1.0));
+        let y2 = (region.bottom() - wr.y).min(wr.height.max(1.0));
+        let cw = x2 - x1;
+        let ch = y2 - y1;
+        if cw > 0.5 && ch > 0.5 {
+            Some(Rect::new(x1, y1, cw, ch))
+        } else {
+            None
+        }
     });
 
     capture_target_window(
@@ -243,19 +248,16 @@ fn capture_target_window(
     if let Some((provider_name, mut res)) = dom_hit {
         notes.extend(std::mem::take(&mut res.notes));
 
-        // If Tier 2B (AT-SPI2/AX/UIA), enrich tree with pixel colors, icons, and __chrome__
+        // If Tier 2B (AT-SPI2/AX/UIA), enrich tree with pixel colors, icons, and __chrome__.
+        // In Region mode, `window_pixels` is ALREADY cropped to `crop_in_window`, so pre-crop
+        // `res.root` BEFORE sampling pixels so color/ink/icon lookups line up 1:1!
         if res.needs_pixel_enrichment {
-            let (mut merged_root, mut merged_assets, merge_notes, mut w, mut h) =
-                hybrid::merge_tree_with_pixels(
-                    Some(res.root),
-                    window_pixels.as_ref(),
-                    res.scale_factor,
-                    &app_name,
-                );
-            notes.extend(merge_notes);
-
-            // If Region mode on AT-SPI window, crop tree coordinates cleanly to the dragged rect
-            if let Some(crop) = crop_in_window {
+            let mut pre_root = res.root;
+            if mode == CaptureMode::Region
+                && let Some(crop) = crop_in_window
+            {
+                let rx = pre_root.bounds.x + crop.x;
+                let ry = pre_root.bounds.y + crop.y;
                 let mut temp_doc = ArchuraDoc::new(
                     CaptureManifest {
                         format_version: FORMAT_VERSION.into(),
@@ -265,20 +267,27 @@ fn capture_target_window(
                         dom_source: res.dom_source.clone(),
                         app_name: app_name.clone(),
                         window_title: window_title.clone(),
-                        original_width: w,
-                        original_height: h,
+                        original_width: pre_root.bounds.width.max(1.0),
+                        original_height: pre_root.bounds.height.max(1.0),
                         scale_factor: res.scale_factor,
                         capture_mode: mode,
                         crop_rect: Some(crop),
                         notes: vec![],
                     },
-                    merged_root,
+                    pre_root,
                 );
-                temp_doc.crop_tree_to_rect(crop);
-                merged_root = temp_doc.root;
-                w = crop.width;
-                h = crop.height;
+                temp_doc.crop_tree_to_rect(Rect::new(rx, ry, crop.width, crop.height));
+                pre_root = temp_doc.root;
             }
+
+            let (merged_root, mut merged_assets, merge_notes, w, h) =
+                hybrid::merge_tree_with_pixels(
+                    Some(pre_root),
+                    window_pixels.as_ref(),
+                    res.scale_factor,
+                    &app_name,
+                );
+            notes.extend(merge_notes);
 
             if let Some(ref img) = window_pixels
                 && let Ok(png) = pixels::encode_png_fast(img)
@@ -519,11 +528,11 @@ fn composite_browser_chrome_strips(
             );
             chrome_html.push_str(&format!(
                 "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;border:1px solid {bcol_css};border-radius:{:.1}px;box-sizing:border-box;pointer-events:none;z-index:2147483647;\"></div>",
-                pad_l - 1.0,
-                pad_t - 1.0,
-                content_w_css + 2.0,
-                content_h_css + 2.0,
-                if r_css > 0.5 { r_css + 1.0 } else { 0.0 }
+                pad_l - 0.5,
+                pad_t - 0.5,
+                content_w_css + 1.0,
+                content_h_css + 1.0,
+                if r_css > 0.5 { r_css + 0.5 } else { 0.0 }
             ));
         }
     }
@@ -776,8 +785,15 @@ fn append_chrome_strip(
                     } else {
                         ""
                     };
+                    let esc_attr = |s: &str| {
+                        s.replace('&', "&amp;")
+                            .replace('"', "&quot;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;")
+                    };
+                    let fam_attr = esc_attr(fam);
                     chrome_html.push_str(&format!(
-                        "<span style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam};font-size:{:.1}px;font-weight:{};line-height:{:.1}px;white-space:nowrap;overflow:hidden;{fade_css}\">{inner_html}</span>",
+                        "<span style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;color:{fg};font-family:{fam_attr};font-size:{:.1}px;font-weight:{};line-height:{:.1}px;white-space:nowrap;overflow:hidden;{fade_css}\">{inner_html}</span>",
                         leaf.bounds.x - strip_rect_css.x,
                         leaf.bounds.y - strip_rect_css.y,
                         leaf.bounds.width,

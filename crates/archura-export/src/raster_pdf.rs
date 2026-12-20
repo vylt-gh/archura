@@ -77,6 +77,15 @@ pub fn export_png(doc: &ArchuraDoc, scale: f32) -> Result<Vec<u8>> {
             }
         }
 
+        let base_scale = doc.manifest.scale_factor.clamp(1.0, 4.0);
+        let req_scale = scale.clamp(0.5, 4.0);
+        if (req_scale - base_scale).abs() >= 0.05 {
+            let factor = req_scale / base_scale;
+            let nw = ((img.width() as f32 * factor).round() as u32).clamp(1, 8192);
+            let nh = ((img.height() as f32 * factor).round() as u32).clamp(1, 8192);
+            img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Lanczos3);
+        }
+
         let mut buf = Cursor::new(Vec::new());
         let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, PngFilterType::Sub);
         enc.write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())?;
