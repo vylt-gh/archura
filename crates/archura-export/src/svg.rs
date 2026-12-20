@@ -422,21 +422,35 @@ fn emit_vector_node(
                 if wrap_blur_clip {
                     let _ = writeln!(out, "    <g{node_clip_attr}>");
                 }
-                // For hollow gradient-border rims (`stroke_grad_id`), inset by `sw * 0.5` so the
-                // stroke stays flush inside the pill's rounded clip boundary!
-                let (bx, by, bw, bh, brx) = if stroke_grad_id.is_some() && !has_fill {
+                // In CSS, borders sit strictly INSIDE the border-box [x, y, w, h], whereas SVG
+                // strokes center on the perimeter (half inside, half outside). Inset DOM borders
+                // (and hollow gradient-border rims) by `sw * 0.5` so ancestor overflow/clipPaths
+                // never slice off the outer half of a 1px bottom/top/side edge!
+                // (`chrome_layer == "1"` borders are already pre-centered by `chrome_vector.rs`/`lib.rs`.)
+                let is_pre_centered_chrome =
+                    ui.raw_attrs.get("chrome_layer").map(String::as_str) == Some("1");
+                let inset_stroke = has_uniform_stroke && !is_pre_centered_chrome;
+                let (bx, by, bw, bh, brx, ins) = if inset_stroke {
                     let ins = sw * 0.5;
                     (
                         b.x + ins,
                         b.y + ins,
                         (b.width - sw).max(0.5),
                         (b.height - sw).max(0.5),
-                        (rx - ins).max(0.0),
+                        if rx > 0.5 { (rx - ins).max(0.0) } else { 0.0 },
+                        ins,
                     )
                 } else {
-                    (b.x, b.y, b.width, b.height, rx)
+                    (b.x, b.y, b.width, b.height, rx, 0.0)
                 };
-                if let Some(radii) = parse_asymmetric_radii(ui, bw, bh) {
+                if let Some(mut radii) = parse_asymmetric_radii(ui, bw, bh) {
+                    if ins > 0.0 {
+                        for r in &mut radii {
+                            if *r > 0.5 {
+                                *r = (*r - ins).max(0.0);
+                            }
+                        }
+                    }
                     let d = rounded_rect_path(bx, by, bw, bh, radii);
                     let _ = writeln!(
                         out,

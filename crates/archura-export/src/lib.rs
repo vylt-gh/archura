@@ -405,13 +405,26 @@ mod tests {
         clipped_img.source = archura_core::ContentSource::HybridImage { asset_id: "av1".into() };
         let mut rad_box = UiNode::new("rad", Role::Panel, Rect::new(100.0, 290.0, 40.0, 40.0));
         rad_box.raw_attrs.insert("bg_gradient".into(), "radial-gradient(transparent 0%, black 100%)".into());
-        doc.root.children.extend([stroked_svg, clipped_img, rad_box]);
+        // Verify DOM uniform 1px border pill is inset by 0.5px so clips never slice its bottom edge,
+        // while pre-centered chrome_layer borders remain untouched.
+        let mut follow_pill = UiNode::new("follow", Role::Button, Rect::new(10.0, 350.0, 90.0, 36.0));
+        follow_pill.style.border_color = Some(Color::rgb(29, 155, 240));
+        follow_pill.style.border_width = 1.0;
+        follow_pill.style.border_radius = 18.0;
+        let mut chrome_border = UiNode::new("cb", Role::Panel, Rect::new(120.0, 350.0, 90.0, 36.0));
+        chrome_border.style.border_color = Some(Color::rgb(53, 55, 55));
+        chrome_border.style.border_width = 1.0;
+        chrome_border.style.border_radius = 8.0;
+        chrome_border.raw_attrs.insert("chrome_layer".into(), "1".into());
+        doc.root.children.extend([stroked_svg, clipped_img, rad_box, follow_pill, chrome_border]);
         let svg3 = svg::render_svg(&doc);
         assert!(svg3.contains(r##"stroke="#ffffff" stroke-width="2" stroke-linecap="round""##), "expected outer <svg> stroke attrs preserved");
         assert!(svg3.contains(r#"opacity="0.70""#), "expected inline <svg> opacity preserved");
         assert!(svg3.contains(r#"<radialGradient id=""#), "expected named-color radial-gradient to emit <radialGradient>");
         assert!(svg3.contains(r##"stop-color="#000000" stop-opacity="0.000""##), "expected transparent first stop preserved");
         assert!(svg3.contains(r#"<g clip-path="url(#clip-"#) && svg3.contains(r#"<image id="thumb""#), "expected rounded image to keep both self and ancestor clipPath");
+        assert!(svg3.contains(r#"<rect id="follow" data-role="Button" x="10.5" y="350.5" width="89.0" height="35.0" rx="17.5""#), "expected DOM pill border inset by 0.5px");
+        assert!(svg3.contains(r#"<rect id="cb" data-role="Panel" x="120.0" y="350.0" width="90.0" height="36.0" rx="8.0""#), "expected pre-centered chrome_layer border un-inset");
 
         // On Linux with fontconfig, generic sans-serif resolves & embeds a real font binary in BOTH SVG and HTML
         #[cfg(target_os = "linux")]
