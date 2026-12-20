@@ -263,7 +263,7 @@ pub fn vectorize_chrome_strip(
                 out_nodes.push(icon_node);
 
                 out_html.push_str(&format!(
-                    "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;pointer-events:none;\">{svg_xml}</div>",
+                    "<div style=\"position:absolute;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;display:flex;align-items:center;justify-content:center;line-height:0;pointer-events:none;\">{svg_xml}</div>",
                     ink_box.x / sx,
                     ink_box.y / sy,
                     css_w,
@@ -609,7 +609,7 @@ fn render_chromium_vector_icon(
     };
 
     let svg_xml = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" width="{iw:.1}" height="{ih:.1}">{inner}</svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" width="{iw:.1}" height="{ih:.1}" style="display:block;width:100%;height:100%;">{inner}</svg>"#
     );
 
     let erase_box = (

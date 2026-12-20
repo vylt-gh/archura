@@ -131,7 +131,7 @@
     "row-gap", "column-gap"
   ];
   const FLEX_ITEM_PROPS = ["flex-grow", "flex-shrink", "flex-basis", "align-self", "order"];
-  const GRID_PROPS = ["grid-template-columns", "grid-template-rows", "row-gap", "column-gap", "align-items", "justify-content"];
+  const GRID_PROPS = ["grid-template-columns", "grid-template-rows", "row-gap", "column-gap", "align-items", "justify-items", "align-content", "justify-content"];
   const GRID_ITEM_PROPS = ["grid-column", "grid-row", "align-self", "justify-self"];
 
   const SKIP_DEFAULTS = {
@@ -161,7 +161,7 @@
     "align-items": "normal", "align-content": "normal", "row-gap": "normal", "column-gap": "normal",
     "flex-grow": "0", "flex-shrink": "1", "flex-basis": "auto", "align-self": "auto", "order": "0",
     "grid-template-columns": "none", "grid-template-rows": "none",
-    "grid-column": "auto", "grid-row": "auto", "justify-self": "auto",
+    "grid-column": "auto", "grid-row": "auto", "justify-items": "normal", "justify-self": "auto",
     "stroke": "none", "stroke-width": "1px"
   };
 
